@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { useState, type RefObject } from "react";
+import type { RefObject } from "react";
 import { DocxEditor, useDocxEditor, useEditorSnapshot } from "@docx-editor.dev/react";
 import type { DocxEditorInstance } from "@docx-editor.dev/core/editor";
 import { ChatPanel } from "./chatPanel";
@@ -42,8 +42,6 @@ export function EditorWorkspace({
   isBlank, isLoadingDocument, loadError, currentDocumentId, isEditorReady,
   editorInstance, onAiEditApplied,
 }: EditorWorkspaceProps) {
-  const [compactPane, setCompactPane] = useState<"document" | "ai">("document");
-
   return (
     <>
           <DocxEditor.Menu
@@ -56,45 +54,10 @@ export function EditorWorkspace({
           <EditorToolbar />
 
           <div
-            className="hidden shrink-0 items-center gap-1 border-b border-[#e3e6eb] bg-white px-3 py-1.5 print:hidden max-[900px]:flex"
-            role="tablist"
-            aria-label="Editor view"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={compactPane === "document"}
-              onClick={() => setCompactPane("document")}
-              className={`flex-1 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                compactPane === "document"
-                  ? "bg-[#1c293b] text-white"
-                  : "bg-[#f4f6f9] text-[#536174] hover:text-[#202938]"
-              }`}
-            >
-              Document
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={compactPane === "ai"}
-              onClick={() => setCompactPane("ai")}
-              className={`flex-1 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                compactPane === "ai"
-                  ? "bg-[#1c293b] text-white"
-                  : "bg-[#f4f6f9] text-[#536174] hover:text-[#202938]"
-              }`}
-            >
-              AI Assistant
-            </button>
-          </div>
-
-          <div
-            className={`${styles.workspace} relative grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_420px] grid-rows-[minmax(0,1fr)] bg-[#f7f8fa] max-[1200px]:grid-cols-[minmax(0,1fr)_340px] max-[900px]:grid-cols-1 max-[900px]:grid-rows-[minmax(0,1fr)]`}
+            className={`${styles.workspace} relative grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_420px] grid-rows-[minmax(0,1fr)] bg-[#f7f8fa] max-[1200px]:grid-cols-[minmax(0,1fr)_360px] max-[950px]:grid-cols-[minmax(0,1fr)_290px] max-[650px]:grid-cols-1 max-[650px]:grid-rows-[auto_auto] max-[650px]:overflow-y-auto`}
           >
             <section
-              className={`${styles.documentStage} flex min-h-0 min-w-0 flex-col overflow-hidden ${
-                compactPane === "ai" ? "max-[900px]:hidden" : ""
-              }`}
+              className={`${styles.documentStage} flex min-h-0 min-w-0 flex-col overflow-hidden max-[650px]:h-[58dvh] max-[650px]:min-h-[340px]`}
             >
               <DocxEditor.HorizontalRuler className="print:hidden" />
               <div
@@ -102,7 +65,9 @@ export function EditorWorkspace({
               >
                 <DocxEditor.Navigation />
                 <DocxEditor.Viewport>
-                  <DocxEditor.VerticalRuler className="print:hidden" />
+                  <div className="absolute left-0 top-6 z-10 max-[650px]:hidden print:hidden">
+                    <DocxEditor.VerticalRuler />
+                  </div>
                   <DocxEditor.Loading>
                     <DocxEditor.Loading.Spinner />
                     <span className="ml-2.5 text-[13px] text-muted">
@@ -132,9 +97,7 @@ export function EditorWorkspace({
             </section>
 
             <aside
-              className={`${styles.aiPanel} flex min-h-0 min-w-0 flex-col border-l border-[#e3e6eb] bg-white max-[900px]:border-l-0 ${
-                compactPane === "document" ? "max-[900px]:hidden" : ""
-              }`}
+              className={`${styles.aiPanel} flex min-h-0 min-w-0 flex-col border-l border-[#e3e6eb] bg-white max-[650px]:h-[62dvh] max-[650px]:min-h-[420px] max-[650px]:border-l-0 max-[650px]:border-t`}
             >
               {isBlank ? (
                 <div className={styles.inspectorHeader}>

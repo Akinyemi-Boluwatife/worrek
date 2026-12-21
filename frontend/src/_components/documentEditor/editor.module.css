@@ -328,4 +328,14 @@
     padding-inline: 8px;
     white-space: nowrap;
   }
+
+  .documentStage {
+    height: 58dvh;
+    min-height: 340px;
+  }
+
+  .aiPanel {
+    height: 62dvh;
+    min-height: 420px;
+  }
 }
