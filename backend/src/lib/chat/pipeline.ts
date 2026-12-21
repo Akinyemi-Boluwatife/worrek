@@ -124,16 +124,29 @@ function toQueuedPendingEdit(
   };
 }
 
-function formatAppliedCompletion(summaries: string[]): string {
-  const unique = [...new Set(summaries.filter(Boolean))];
-  if (!unique.length) {
-    return "Changes applied to the editor. Save the document to keep them.";
-  }
-  const detail =
-    unique.length <= 3
-      ? unique.join("; ")
-      : `${unique.slice(0, 2).join("; ")}; and ${unique.length - 2} more change(s)`;
-  return `Changes applied to the editor (${detail}). Save the document to keep them.`;
+function cleanSummaryText(text: string | undefined): string | undefined {
+  if (!text) return undefined;
+  const cleaned = text
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  return /[.!?]$/.test(cleaned) ? cleaned : `${cleaned}.`;
+}
+
+function formatAppliedCompletion(
+  summary: string | undefined,
+  summaries: string[],
+): string {
+  const clean = cleanSummaryText(summary);
+  if (clean) return clean;
+  const unique = [...new Set(summaries.map((item) => item.trim()).filter(Boolean))];
+  if (!unique.length) return "Done — your changes have been applied and saved.";
+  if (unique.length === 1) return unique[0];
+  return "Done — your changes have been applied and saved.";
 }
 
 function formatExhaustedMessage(lastErrors: string[]): string {
@@ -337,7 +350,7 @@ export async function runChatPipeline(
             return;
           }
         }
-        const message = formatAppliedCompletion(appliedSummaries);
+        const message = formatAppliedCompletion(queue?.summary, appliedSummaries);
         await persistAndFinish({
           status: "completed",
           messages: [...turn.messages, { role: "assistant", content: message }],
@@ -370,6 +383,7 @@ export async function runChatPipeline(
                 const planned = tryPlanRemainingOps(resolved.operations, snapshot);
                 const nextQueue: QueuedIntent = {
                   rootToolCallId: queue.rootToolCallId,
+                  ...(queue.summary ? { summary: queue.summary } : {}),
                   remainingOps: planned?.stillRemaining ?? [],
                   batchIndex: 0,
                   totalBatches: batches.length,
@@ -1047,8 +1061,10 @@ async function runModelLoop(args: {
         call.toolCallId,
         now(),
       );
+      const summary = cleanSummaryText(parsed.data.summary);
       const intentQueue: QueuedIntent = {
         rootToolCallId: call.toolCallId,
+        ...(summary ? { summary } : {}),
         remainingOps: planned?.stillRemaining ?? [],
         batchIndex: 0,
         totalBatches: batches.length,

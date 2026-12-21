@@ -496,6 +496,7 @@ export type ChatEvent =
 
 export type QueuedIntent = {
   rootToolCallId: string;
+  summary?: string;
   remainingOps: unknown[];
   batchIndex: number;
   totalBatches: number;

@@ -204,6 +204,16 @@ export async function streamChat(
   }
 }
 
+export function formatAssistantText(text: string): string {
+  return text
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/(^|[^\w*])\*([^*\n]+)\*(?=[^\w*]|$)/g, "$1$2")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, "")
+    .replace(/^[ \t]*\*[ \t]+/gm, "• ");
+}
+
 export type ChatDisplay = { id: string; role: "user" | "assistant" | "status"; text: string };
 
 export function displayHistory(turns: StoredTurn[]): ChatDisplay[] {
@@ -227,7 +237,7 @@ export function displayHistory(turns: StoredTurn[]): ChatDisplay[] {
         if (status === "ok") return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Document inspection completed." }];
         return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Document inspection could not be completed." }];
       }
-      if (status === "applied") return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Changes applied to the editor. Save the document to keep them." }];
+      if (status === "applied") return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Changes applied and saved." }];
       if (status === "rejected") return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Suggestion rejected." }];
       if (status === "conflict" || status === "failed") return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Suggestion could not be applied." }];
     }

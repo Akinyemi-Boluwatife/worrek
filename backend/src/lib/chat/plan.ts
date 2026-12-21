@@ -155,41 +155,69 @@ export function planBatches(
   return batches;
 }
 
+function shortSnippet(text: string): string {
+  const cleaned = text.replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  return cleaned.length > 48 ? `${cleaned.slice(0, 45).trimEnd()}…` : cleaned;
+}
+
 export function summarizeBatchOperations(batch: EditBatch): string {
-  const parts: string[] = [];
-  for (const op of batch.operations) {
+  if (batch.operations.length === 0) return "Updated the document.";
+
+  const types = new Set(batch.operations.map((op) => op.type));
+  if (batch.operations.length === 1) {
+    const op = batch.operations[0];
     switch (op.type) {
-      case "replaceParagraph":
-        parts.push(`Rewrote paragraph ${op.paragraphId}`);
-        break;
+      case "deleteParagraph": {
+        const snippet = shortSnippet(op.expectedText);
+        return snippet ? `Removed "${snippet}".` : "Removed the paragraph.";
+      }
+      case "replaceParagraph": {
+        const snippet = shortSnippet(op.text);
+        return snippet
+          ? `Updated the paragraph to "${snippet}".`
+          : "Updated the paragraph.";
+      }
       case "replaceText":
-        parts.push(
-          op.start === op.end
-            ? `Inserted text in ${op.paragraphId}`
-            : op.text === ""
-              ? `Deleted text in ${op.paragraphId}`
-              : `Updated text in ${op.paragraphId}`,
-        );
-        break;
-      case "insertParagraph":
-        parts.push(
-          `Inserted paragraph${op.afterId ? ` after ${op.afterId}` : " at start"}`,
-        );
-        break;
-      case "deleteParagraph":
-        parts.push(`Deleted paragraph ${op.paragraphId}`);
-        break;
+        return op.start === op.end
+          ? "Added the requested text."
+          : op.text === ""
+            ? "Removed the requested text."
+            : "Updated the requested text.";
+      case "insertParagraph": {
+        const snippet = shortSnippet(op.text);
+        return snippet ? `Added "${snippet}".` : "Added a new paragraph.";
+      }
       case "formatText":
-        parts.push(`Formatted text in ${op.paragraphId}`);
-        break;
+        return "Updated the text formatting.";
       case "formatParagraph":
-        if (op.list !== null) parts.push(`Set list (${op.list}) on ${op.paragraphId}`);
-        else if (op.heading !== null)
-          parts.push(`Set heading H${op.heading} on ${op.paragraphId}`);
-        else parts.push(`Formatted paragraph ${op.paragraphId}`);
-        break;
+        return "Updated the paragraph formatting.";
     }
   }
-  if (parts.length <= 3) return parts.join("; ");
-  return `${parts.slice(0, 2).join("; ")}; and ${parts.length - 2} more change(s)`;
+
+  if (types.size === 1) {
+    const only = [...types][0];
+    switch (only) {
+      case "deleteParagraph": {
+        const firstSnippet = shortSnippet(
+          batch.operations.find((op) => op.type === "deleteParagraph")
+            ?.expectedText ?? "",
+        );
+        return firstSnippet
+          ? `Removed "${firstSnippet}" and related lines.`
+          : "Removed the requested paragraphs.";
+      }
+      case "insertParagraph":
+        return "Added the requested paragraphs.";
+      case "replaceParagraph":
+      case "replaceText":
+        return "Updated the requested sections.";
+      case "formatText":
+        return "Updated the text formatting.";
+      case "formatParagraph":
+        return "Updated the paragraph formatting.";
+    }
+  }
+
+  return "Updated the document as requested.";
 }

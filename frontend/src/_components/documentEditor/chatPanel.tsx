@@ -11,6 +11,7 @@ import {
 import {
   cancelChat,
   displayHistory,
+  formatAssistantText,
   getChatHistory,
   inspectionResultBody,
   streamChat,
@@ -147,9 +148,11 @@ function operationDescription(operation: ChatOperation) {
 export function ChatPanel({
   documentId,
   editor,
+  onAiEditApplied,
 }: {
   documentId: string | null;
   editor: DocxEditorInstance | null;
+  onAiEditApplied?: () => void;
 }) {
   const adapter = useRef<ChatEditor | null>(null);
   const controller = useRef<AbortController | null>(null);
@@ -457,6 +460,9 @@ export function ChatPanel({
         if (choice === "apply" && !pending.recovered) {
           const outcome = adapter.current.apply(pending.edit.batch);
           ({ snapshot, status, message } = outcome);
+          if (status === "applied") {
+            onAiEditApplied?.();
+          }
         } else {
           snapshot = adapter.current.snapshot();
           message = pending.recovered
@@ -722,7 +728,9 @@ export function ChatPanel({
                   key={message.id}
                   className={`${styles.chatMessage} ${message.role === "user" ? styles.chatUser : message.role === "status" ? styles.chatStatus : styles.chatAssistant}`}
                 >
-                  {message.text}
+                  {message.role === "assistant"
+                    ? formatAssistantText(message.text)
+                    : message.text}
                 </div>
               ) : null,
             )}

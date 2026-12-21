@@ -97,6 +97,14 @@ export const intentOperationSchema = z.discriminatedUnion("type", [
 // Root z.object required by DeepSeek function calling schemas.
 export const editIntentSchema = z
   .object({
+    summary: z
+      .string()
+      .trim()
+      .max(240)
+      .optional()
+      .describe(
+        "Short, natural past-tense sentence describing what was changed for the user, with no paragraph IDs or Markdown (for example: 'Removed the Waitress experience section.').",
+      ),
     operations: z.array(intentOperationSchema).min(1).max(50),
   })
   .strip();

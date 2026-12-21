@@ -34,12 +34,13 @@ type EditorWorkspaceProps = {
   currentDocumentId: string | null;
   isEditorReady: boolean;
   editorInstance: DocxEditorInstance | null;
+  onAiEditApplied: () => void;
 };
 
 export function EditorWorkspace({
   currentDocumentTitle, fileName, fileInputRef, onSaveDocx, onFileSelect,
   isBlank, isLoadingDocument, loadError, currentDocumentId, isEditorReady,
-  editorInstance,
+  editorInstance, onAiEditApplied,
 }: EditorWorkspaceProps) {
   return (
     <>
@@ -155,6 +156,7 @@ export function EditorWorkspace({
                   key={currentDocumentId ?? "unsaved"}
                   documentId={currentDocumentId}
                   editor={isEditorReady ? editorInstance : null}
+                  onAiEditApplied={onAiEditApplied}
                 />
               )}
             </aside>
