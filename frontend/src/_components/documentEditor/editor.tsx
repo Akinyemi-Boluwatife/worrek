@@ -11,7 +11,7 @@ import {
   readEditorFile,
   saveEditorDocument,
 } from "@/_lib/editorPage";
-import type { OpenDocumentResult } from "@/_lib/documentClient";
+import { saveDocument, type OpenDocumentResult } from "@/_lib/documentClient";
 import { useEditorDocumentLoad } from "@/_lib/useEditorDocumentLoad";
 import { useEditorRename } from "@/_lib/useEditorRename";
 import { useEditorStore } from "@/_stores/editor.store";
@@ -51,6 +51,8 @@ export function Editor({
   } = useEditorRename(fileName);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const moreMenuRef = useRef<HTMLDetailsElement>(null);
+  const autoSaveInFlightRef = useRef(false);
+  const pendingAutoSaveRef = useRef(false);
   const isBlank = buffer === null && !newDocument;
   const currentDocumentId = useEditorStore((state) => state.currentDocumentId);
 
@@ -163,6 +165,58 @@ export function Editor({
       });
   }
 
+  async function onAutoSaveAfterAiEdit() {
+    const editor = editorRef.current;
+    const docId = useEditorStore.getState().currentDocumentId;
+    if (!editor || !docId) return;
+
+    if (autoSaveInFlightRef.current) {
+      pendingAutoSaveRef.current = true;
+      return;
+    }
+
+    autoSaveInFlightRef.current = true;
+    setSaveStatus("saving");
+    try {
+      do {
+        pendingAutoSaveRef.current = false;
+        const revisionAtSave = editor.getDocumentHandle().revision;
+        const content = await editor.save();
+        if (!content) {
+          setSaveStatus(
+            "error",
+            "We couldn't read this document. Please try again.",
+          );
+          return;
+        }
+        const result = await saveDocument(docId, content);
+        if (result.success) {
+          setCurrentDocument({
+            id: result.document.id,
+            title: result.document.title,
+          });
+          if (editor.getDocumentHandle().revision !== revisionAtSave) {
+            pendingAutoSaveRef.current = true;
+          }
+        } else {
+          setSaveStatus("error", result.message);
+          return;
+        }
+      } while (pendingAutoSaveRef.current);
+    } catch (error) {
+      console.error(
+        "Auto-saving document after AI edit failed:",
+        error instanceof Error ? error.message : "Unknown error",
+      );
+      setSaveStatus(
+        "error",
+        "We couldn't save this document right now. Please try again.",
+      );
+    } finally {
+      autoSaveInFlightRef.current = false;
+    }
+  }
+
   function onSaveDocx() {
     if (!isEditorReady) return;
     void downloadEditorDocument(editorRef.current, fileName);
@@ -242,6 +296,7 @@ export function Editor({
             currentDocumentId={currentDocumentId}
             isEditorReady={isEditorReady}
             editorInstance={editorInstance}
+            onAiEditApplied={() => void onAutoSaveAfterAiEdit()}
           />
         </DocxEditor.Root>
       </LocaleProvider>

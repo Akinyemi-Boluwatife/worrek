@@ -284,3 +284,57 @@ test("one approved batch removes three exact project paragraphs", () => {
   } }, state, removed.snapshot);
   chat.dispose();
 });
+
+test("snapshot caches paragraphs at the same revision and invalidates on edits", () => {
+  const { chat, host, editor } = fixture();
+  let executeCalls = 0;
+  const originalExecute = host.execute.bind(host);
+  host.execute = (request) => {
+    executeCalls += 1;
+    return originalExecute(request);
+  };
+
+  const first = chat.snapshot();
+  assert.ok(executeCalls > 0);
+  const callsAfterFirst = executeCalls;
+
+  const second = chat.snapshot();
+  assert.equal(executeCalls, callsAfterFirst);
+  assert.equal(second.revision, first.revision);
+  assert.deepEqual(second.paragraphs, first.paragraphs);
+
+  const bodyNode = editor.surface.session.part().root.children.find((node) => node.kind === "body");
+  const paragraphNodeId = storyParagraphs(bodyNode)[0].id;
+  editor.surface.state = () => ({ selection: { anchor: { paragraphId: paragraphNodeId, offset: 0 }, head: { paragraphId: paragraphNodeId, offset: 0 } } });
+  const third = chat.snapshot();
+  assert.equal(executeCalls, callsAfterFirst);
+  assert.equal(third.selection?.paragraphId, first.paragraphs[0].id);
+
+  const applied = chat.apply({ revision: first.revision, operations: [
+    { type: "replaceText", paragraphId: first.paragraphs[0].id, expectedText: "", start: 0, end: 0, text: "Updated text" },
+  ] });
+  assert.equal(applied.status, "applied");
+  assert.ok(executeCalls > callsAfterFirst);
+  assert.equal(applied.snapshot.paragraphs[0].text, "Updated text");
+  assert.notEqual(applied.snapshot.revision, first.revision);
+  chat.dispose();
+});
+
+test("snapshot preserves soft line breaks inside paragraph text", () => {
+  const { chat, host } = fixture();
+  const originalExecute = host.execute.bind(host);
+  host.execute = (request) => {
+    const response = originalExecute(request);
+    if (request.operations.length === 1 && request.operations[0].op === "getText") {
+      return {
+        ...response,
+        results: [{ status: "ok", value: { kind: "text", text: "Line one\nLine two" } }],
+      };
+    }
+    return response;
+  };
+  const snap = chat.snapshot();
+  assert.equal(snap.paragraphs[0].text, "Line one\nLine two");
+  assert.equal(snapshotSchema.safeParse(snap).success, true);
+  chat.dispose();
+});

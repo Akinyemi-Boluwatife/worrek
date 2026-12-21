@@ -1,20 +1,26 @@
 import { Hono } from "hono";
 import { zValidator } from "@hono/zod-validator";
 
-import { createDb } from "../db";
+import { closeDb, createDb } from "../db";
 import { waitlist } from "../db/schema";
 import { joinWaitlistSchema } from "../validators/waitlist.validator";
-import { requireAuth } from "../middleware/requireAuth.middleware";
+import {
+  requireAuth,
+  type AuthVariables,
+} from "../middleware/requireAuth.middleware";
 
 type Bindings = {
   HYPERDRIVE: Hyperdrive;
 };
 
-export const waitlistRoute = new Hono<{ Bindings: Bindings }>();
+export const waitlistRoute = new Hono<{
+  Bindings: Bindings;
+  Variables: AuthVariables;
+}>();
 
 waitlistRoute.get("/", requireAuth, async (c) => {
   try {
-    const db = await createDb(c.env.HYPERDRIVE);
+    const db = c.get("db");
 
     const allWaitlist = await db.select().from(waitlist);
 
@@ -39,8 +45,9 @@ waitlistRoute.get("/", requireAuth, async (c) => {
 });
 
 waitlistRoute.post("/", zValidator("json", joinWaitlistSchema), async (c) => {
+  let db: Awaited<ReturnType<typeof createDb>> | undefined;
   try {
-    const db = await createDb(c.env.HYPERDRIVE);
+    db = await createDb(c.env.HYPERDRIVE);
 
     const data = c.req.valid("json");
 
@@ -82,5 +89,7 @@ waitlistRoute.post("/", zValidator("json", joinWaitlistSchema), async (c) => {
       },
       500,
     );
+  } finally {
+    await closeDb(db);
   }
 });

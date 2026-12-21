@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import { Hono } from "hono";
 
-import { createDb } from "../db";
+import { closeDb, createDb } from "../db";
 
 type Bindings = {
   HYPERDRIVE: Hyperdrive;
@@ -10,8 +10,9 @@ type Bindings = {
 export const databaseHealthRoute = new Hono<{ Bindings: Bindings }>();
 
 databaseHealthRoute.get("/", async (c) => {
+  let db: Awaited<ReturnType<typeof createDb>> | undefined;
   try {
-    const db = await createDb(c.env.HYPERDRIVE);
+    db = await createDb(c.env.HYPERDRIVE);
 
     await db.execute(sql`SELECT 1`);
 
@@ -34,5 +35,7 @@ databaseHealthRoute.get("/", async (c) => {
       },
       503,
     );
+  } finally {
+    await closeDb(db);
   }
 });

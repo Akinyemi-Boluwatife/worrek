@@ -1,7 +1,6 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { Hono, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import { document } from "../db/schema";
 import {
@@ -10,14 +9,15 @@ import {
 } from "../middleware/requireAuth.middleware";
 import { trustedOrigins } from "../lib/better-auth/options";
 import {
+  cancelChatSchema,
   ChatError,
-  chatToolResultSchema,
   chatInputSchema,
-  GENERATION_TIMEOUT_MS,
+  chatToolResultSchema,
   MAX_REQUEST_BYTES,
 } from "../lib/chat/contracts";
-import { ChatRepository } from "../lib/chat/repository";
-import { createChatModel, generateChat } from "../lib/chat/generation";
+import type { DocumentChatStub } from "../lib/chat/engine";
+
+const ALLOWED_ORIGINS = [...trustedOrigins, "http://localhost:3000"];
 
 type ChatEnv = {
   Bindings: CloudflareBindings & {
@@ -26,46 +26,113 @@ type ChatEnv = {
   };
   Variables: AuthVariables & {
     chatDocument: { id: string; title: string };
-    chatStreaming: boolean;
   };
 };
 
-// Injection is used by route tests; production always uses requireAuth and the direct DeepSeek provider.
+function defaultGetChatStub(
+  documentId: string,
+  env: ChatEnv["Bindings"],
+): DocumentChatStub {
+  return env.DOCUMENT_CHAT.getByName(documentId) as unknown as DocumentChatStub;
+}
+
+function logChatRouteError(event: string, error: unknown, turnId?: string) {
+  console.error(
+    JSON.stringify({
+      event,
+      turnId,
+      errorName: error instanceof Error ? error.name : typeof error,
+      errorMessage:
+        error instanceof Error ? error.message.slice(0, 200) : undefined,
+      reasonCode:
+        error instanceof ChatError
+          ? error.status
+          : typeof error === "object" &&
+              error !== null &&
+              "code" in error &&
+              (typeof error.code === "string" || typeof error.code === "number")
+            ? error.code
+            : undefined,
+    }),
+  );
+}
+
+async function forwardDoResponse(
+  response: Response,
+  defaultErrorMessage: string,
+): Promise<Response> {
+  if (response.ok) {
+    const headers = new Headers(response.headers);
+    headers.set("Cache-Control", "private, no-store");
+    if (headers.get("Content-Type")?.includes("text/event-stream")) {
+      headers.set("Cache-Control", "private, no-cache, no-transform");
+      headers.set("X-Accel-Buffering", "no");
+      headers.set("Content-Encoding", "Identity");
+    }
+    return new Response(response.body, {
+      status: response.status,
+      headers,
+    });
+  }
+  const text = await response.text().catch(() => "");
+  if (text) {
+    return new Response(text, {
+      status: response.status,
+      headers: {
+        "Content-Type":
+          response.headers.get("Content-Type") ?? "application/json",
+        "Cache-Control": "private, no-store",
+      },
+    });
+  }
+  return new Response(JSON.stringify({ message: defaultErrorMessage }), {
+    status: response.status || 500,
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "private, no-store",
+    },
+  });
+}
+
+// Injection is used by route tests; production always uses requireAuth and DOCUMENT_CHAT.
 export function createChatRoute(
   dependencies: {
     authenticate?: MiddlewareHandler<ChatEnv>;
-    model?: typeof createChatModel;
+    getChatStub?: (
+      documentId: string,
+      env: ChatEnv["Bindings"],
+    ) => DocumentChatStub;
   } = {},
 ) {
   const route = new Hono<ChatEnv>();
+  const getStub = dependencies.getChatStub ?? defaultGetChatStub;
+
   route.onError((error, c) => {
-    if (error instanceof ChatError)
+    if (error instanceof ChatError) {
       return c.json({ message: error.message }, error.status);
-    console.error(JSON.stringify({ event: "document_chat_request_failed" }));
+    }
+    logChatRouteError("document_chat_request_failed", error);
     return c.json({ message: "Document chat request failed." }, 500);
   });
+
   if (dependencies.authenticate) route.use("*", dependencies.authenticate);
   else route.use("*", requireAuth);
-  route.use("*", async (c, next) => {
-    try {
-      await next();
-    } finally {
-      // Streaming responses retain their connection until generation and persistence finish.
-      if (!c.get("chatStreaming")) await c.get("db").$client.end();
-    }
-  });
+
   route.use("/:id/*", async (c, next) => {
     const origin = c.req.header("Origin");
     if (
       c.req.method === "POST" &&
       origin &&
-      ![...trustedOrigins, "http://localhost:3000"].includes(origin)
+      !ALLOWED_ORIGINS.includes(origin)
     ) {
+      await c.get("closeDb")();
       return c.json({ message: "Origin is not allowed." }, 403);
     }
     const id = c.req.param("id");
-    if (!z.uuid().safeParse(id).success)
+    if (!z.uuid().safeParse(id).success) {
+      await c.get("closeDb")();
       return c.json({ message: "Document not found." }, 404);
+    }
     const [saved] = await c
       .get("db")
       .select({ id: document.id, title: document.title })
@@ -78,47 +145,27 @@ export function createChatRoute(
         ),
       )
       .limit(1);
+    // Release Hyperdrive/Postgres immediately before waking the Durable Object.
+    await c.get("closeDb")();
     if (!saved) return c.json({ message: "Document not found." }, 404);
     c.set("chatDocument", saved);
     c.header("Cache-Control", "private, no-store");
     await next();
   });
+
   route.get("/:id/chat", async (c) => {
     const before = c.req.query("before");
     const parsed = z.coerce.number().int().positive().safeParse(before);
-    if (before !== undefined && !parsed.success)
+    if (before !== undefined && !parsed.success) {
       return c.json({ message: "Invalid history cursor." }, 400);
-    const repository = new ChatRepository(
-      c.get("db"),
-      c.get("chatDocument").id,
-    );
-    const { turns, conversation } = await repository.history(
+    }
+    const stub = getStub(c.get("chatDocument").id, c.env);
+    const result = await stub.getHistory(
       before === undefined ? undefined : parsed.data,
     );
-    return c.json({
-      data: turns.map(
-        ({ snapshot: _snapshot, requests: _requests, ...turn }) => ({
-          ...turn,
-          status:
-            turn.status === "running" &&
-            (!conversation?.leaseUntil ||
-              conversation.leaseUntil.getTime() <= Date.now())
-              ? "interrupted"
-              : turn.status === "awaiting_tools" &&
-                  turn.pendingEdit &&
-                  new Date(turn.pendingEdit.expiresAt).getTime() <= Date.now()
-                ? "interrupted"
-                : turn.status,
-          pendingEdit:
-            turn.pendingEdit &&
-            new Date(turn.pendingEdit.expiresAt).getTime() > Date.now()
-              ? turn.pendingEdit
-              : null,
-        }),
-      ),
-      nextCursor: turns.length === 30 ? turns[turns.length - 1].sequence : null,
-    });
+    return c.json(result);
   });
+
   route.post(
     "/:id/chat/*",
     bodyLimit({
@@ -134,13 +181,13 @@ export function createChatRoute(
     }),
   );
 
-  for (const path of ["/:id/chat", "/:id/chat/tool-results"]) {
+  for (const [path, doPath, schema] of [
+    ["/:id/chat", "/start", chatInputSchema],
+    ["/:id/chat/tool-results", "/tool-results", chatToolResultSchema],
+  ] as const) {
     route.post(path, async (c) => {
-      const schema = path.endsWith("tool-results")
-        ? chatToolResultSchema
-        : chatInputSchema;
       const parsed = schema.safeParse(await c.req.json().catch(() => null));
-      if (!parsed.success)
+      if (!parsed.success) {
         return c.json(
           {
             message: "Invalid chat request.",
@@ -151,73 +198,79 @@ export function createChatRoute(
           },
           400,
         );
-      const model = (dependencies.model ?? createChatModel)(c.env);
-      const repository = new ChatRepository(
-        c.get("db"),
-        c.get("chatDocument").id,
-      );
-      const digest = await crypto.subtle.digest(
-        "SHA-256",
-        new TextEncoder().encode(JSON.stringify(parsed.data)),
-      );
-      const hash = Array.from(new Uint8Array(digest), (b) =>
-        b.toString(16).padStart(2, "0"),
-      ).join("");
-      const accepted = await repository.begin(parsed.data, hash);
-      if (accepted.duplicate) {
-        return c.json({
-          duplicate: true,
-          turnId: accepted.turn.id,
-          status: accepted.turn.status,
-        });
       }
-      const controller = new AbortController();
-      const abort = () => controller.abort();
-      c.req.raw.signal.addEventListener("abort", abort, { once: true });
-      if (c.req.raw.signal.aborted) abort();
-      c.header("Content-Encoding", "Identity");
-      c.set("chatStreaming", true);
-      return streamSSE(
-        c,
-        async (stream) => {
-          stream.onAbort(abort);
-          const timeout = setTimeout(abort, GENERATION_TIMEOUT_MS);
-          const work = generateChat({
-            model,
-            repository,
-            ...accepted,
-            title: c.get("chatDocument").title,
-            signal: controller.signal,
-            emit: async (event) => {
-              controller.signal.throwIfAborted();
-              await stream.writeSSE({
-                event: event.type,
-                data: JSON.stringify(event),
-              });
-            },
-          });
-          // Keep cancellation cleanup (including releasing the DB lease) alive on disconnect.
-          c.executionCtx.waitUntil(
-            work.finally(() => c.get("db").$client.end()).catch(() => {}),
-          );
-          try {
-            await work;
-          } finally {
-            clearTimeout(timeout);
-            c.req.raw.signal.removeEventListener("abort", abort);
-          }
-        },
-        async () => {
-          console.error(
-            JSON.stringify({
-              event: "document_chat_stream_failed",
-              turnId: accepted.turn.id,
-            }),
-          );
-        },
+      const { id, title } = c.get("chatDocument");
+      const stub = getStub(id, c.env);
+      const accept = c.req.header("Accept") ?? "text/event-stream";
+      const response = await stub.fetch(
+        new Request(`http://do${doPath}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: accept,
+            "X-Document-Title": encodeURIComponent(title),
+          },
+          body: JSON.stringify(parsed.data),
+          signal: c.req.raw.signal,
+        }),
       );
+      return forwardDoResponse(response, "Document chat request failed.");
     });
   }
+
+  route.get("/:id/chat/stream", async (c) => {
+    const turnId = c.req.query("turnId");
+    const afterSeq = c.req.query("afterSeq");
+    if (!turnId || !z.uuid().safeParse(turnId).success) {
+      return c.json({ message: "Invalid turn ID." }, 400);
+    }
+    const parsedAfter = z.coerce
+      .number()
+      .int()
+      .nonnegative()
+      .safeParse(afterSeq ?? "0");
+    if (!parsedAfter.success) {
+      return c.json({ message: "Invalid stream cursor." }, 400);
+    }
+    const stub = getStub(c.get("chatDocument").id, c.env);
+    const response = await stub.fetch(
+      new Request(
+        `http://do/stream?turnId=${encodeURIComponent(turnId)}&afterSeq=${parsedAfter.data}`,
+        {
+          method: "GET",
+          headers: { Accept: "text/event-stream" },
+          signal: c.req.raw.signal,
+        },
+      ),
+    );
+    return forwardDoResponse(response, "Document chat stream unavailable.");
+  });
+
+  route.post("/:id/chat/cancel", async (c) => {
+    const rawBody = await c.req.text();
+    const body = rawBody
+      ? (() => {
+          try {
+            return JSON.parse(rawBody) as unknown;
+          } catch {
+            return null;
+          }
+        })()
+      : {};
+    if (body === null) {
+      return c.json({ message: "Invalid cancel request." }, 400);
+    }
+    const parsed = cancelChatSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ message: "Invalid cancel request." }, 400);
+    }
+    const stub = getStub(c.get("chatDocument").id, c.env);
+    const result = await stub.cancelActiveTurn(
+      parsed.data.reason ?? "Cancelled by user.",
+    );
+    return c.json(result);
+  });
+
   return route;
 }
 

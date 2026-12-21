@@ -5,9 +5,11 @@ import { waitlistRoute } from "./routes/waitlist.route";
 import { documentRoute } from "./routes/document.route";
 import { chatRoute } from "./routes/chat.route";
 import { databaseHealthRoute } from "./routes/databaseHealth.route";
+import { closeDb, createDb } from "./db";
 import { createAuth } from "./lib/better-auth";
 import { trustedOrigins } from "./lib/better-auth/options";
-import { requireAuth } from "./middleware/requireAuth.middleware";
+
+export { DocumentChatDO } from "./durable-objects/documentChat.do";
 
 export const app = new Hono<{ Bindings: CloudflareBindings }>();
 
@@ -20,15 +22,20 @@ app.use(
 );
 
 app.all("/api/auth/*", async (c) => {
-  const auth = await createAuth(c.env);
+  const db = await createDb(c.env.HYPERDRIVE);
+  try {
+    const auth = await createAuth(c.env, db);
 
-  return auth.handler(c.req.raw);
+    return await auth.handler(c.req.raw);
+  } finally {
+    await closeDb(db);
+  }
 });
 
 app.use(
   "/api/*",
   cors({
-    origin: "http://localhost:3000",
+    origin: [...trustedOrigins, "http://localhost:3000"],
     credentials: true,
   }),
 );

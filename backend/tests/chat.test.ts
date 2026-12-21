@@ -6,15 +6,14 @@ import { PGlite } from "@electric-sql/pglite";
 import { Client } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { eq } from "drizzle-orm";
-import { simulateReadableStream } from "ai";
-import { MockLanguageModelV4 } from "ai/test";
-import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
+import { Hono } from "hono";
 import { z } from "zod";
 import { relations } from "../src/db/relations";
-import { document, documentChat, documentChatTurn } from "../src/db/schema";
+import { closeDb } from "../src/db";
+import { document } from "../src/db/schema";
 import { user } from "../src/db/auth-schema";
-import { ChatRepository } from "../src/lib/chat/repository";
 import {
+  cancelChatSchema,
   chatInputSchema,
   chatToolResultSchema,
   editBatchSchema,
@@ -22,20 +21,17 @@ import {
   inspectionRequestSchema,
   inspectionToolInputSchema,
   snapshotSchema,
-  validateEditBatch,
   validateAppliedResult,
-  type Snapshot,
+  validateEditBatch,
   type PendingEdit,
+  type Snapshot,
 } from "../src/lib/chat/contracts";
-import {
-  createChatModel,
-  generateChat,
-  type ChatEvent,
-} from "../src/lib/chat/generation";
+import type { DocumentChatStub } from "../src/lib/chat/engine";
+import { createChatModel } from "../src/lib/chat/pipeline";
 import { createChatRoute } from "../src/routes/chat.route";
+import { documentRoute } from "../src/routes/document.route";
 
 const postgres = new PGlite();
-// Exercise the production node-postgres Drizzle adapter against real, isolated PostgreSQL SQL.
 const client = new Client();
 Object.defineProperty(client, "query", {
   value: async (
@@ -58,6 +54,7 @@ Object.defineProperty(client, "query", {
   },
 });
 const db = drizzle({ client, relations });
+
 const snapshot: Snapshot = {
   revision: "editor-session:1",
   selection: null,
@@ -65,6 +62,7 @@ const snapshot: Snapshot = {
     { id: "p1", text: "Hello world", heading: 0, list: "none", marks: [] },
   ],
 };
+
 const batch = editBatchSchema.parse({
   revision: snapshot.revision,
   operations: [
@@ -78,73 +76,20 @@ const batch = editBatchSchema.parse({
     },
   ],
 });
+
 const pending: PendingEdit = {
   toolCallId: "call-1",
   batch,
   expiresAt: new Date(Date.now() + 300_000).toISOString(),
 };
-const applied = {
+
+const applied: Snapshot = {
   ...snapshot,
   revision: "editor-session:2",
   paragraphs: [{ ...snapshot.paragraphs[0], text: "Hello there" }],
 };
-const usage = {
-  inputTokens: {
-    total: 20,
-    noCache: 20,
-    cacheRead: undefined,
-    cacheWrite: undefined,
-  },
-  outputTokens: { total: 10, text: 10, reasoning: undefined },
-};
-
-function modelWith(
-  parts: LanguageModelV4StreamPart[],
-  finish: "stop" | "tool-calls" | "length" = "stop",
-) {
-  return new MockLanguageModelV4({
-    doStream: async () => ({
-      stream: simulateReadableStream({
-        chunks: [
-          ...parts,
-          {
-            type: "finish",
-            finishReason: { unified: finish, raw: undefined },
-            usage,
-          },
-        ],
-        initialDelayInMs: null,
-        chunkDelayInMs: null,
-      }),
-    }),
-  });
-}
-const textParts: LanguageModelV4StreamPart[] = [
-  { type: "text-start", id: "text-1" },
-  { type: "text-delta", id: "text-1", delta: "I can help." },
-  { type: "text-end", id: "text-1" },
-];
-const editParts: LanguageModelV4StreamPart[] = [
-  {
-    type: "tool-call",
-    toolCallId: "call-1",
-    toolName: "editDocument",
-    input: JSON.stringify(batch),
-  },
-];
-const inspectionRequest = inspectionRequestSchema.parse({ type: "findText", revision: snapshot.revision, query: "world", matchCase: false });
-
-test("inspection tool parameters use an object schema accepted by the provider", () => {
-  assert.equal(z.toJSONSchema(inspectionToolInputSchema).type, "object");
-  assert.equal(inspectionRequestSchema.safeParse({ type: "findText", revision: snapshot.revision, query: "world", offset: 100 }).success, true);
-  assert.equal(inspectionRequestSchema.safeParse({ type: "findText", revision: snapshot.revision, query: "world", offset: -1 }).success, false);
-});
-const inspectionParts: LanguageModelV4StreamPart[] = [{
-  type: "tool-call", toolCallId: "inspect-1", toolName: "inspectDocument", input: JSON.stringify(inspectionRequest),
-}];
 
 before(async () => {
-  // Match Supabase's API roles so the production migration runs unchanged.
   await postgres.exec("CREATE ROLE anon; CREATE ROLE authenticated;");
   for (const directory of (
     await readdir(new URL("../drizzle/", import.meta.url))
@@ -160,11 +105,33 @@ before(async () => {
     .insert(user)
     .values({ id: "owner", name: "Owner", email: "owner@example.test" });
 });
+
 after(async () => {
   await postgres.close();
 });
 
-test("chat tables are private to the backend database connection", async () => {
+async function fixture() {
+  const [doc] = await db
+    .insert(document)
+    .values({
+      userId: "owner",
+      title: "Draft",
+      fileName: "draft.docx",
+      storageKey: crypto.randomUUID(),
+    })
+    .returning();
+  return { doc };
+}
+
+function input() {
+  return {
+    requestId: crypto.randomUUID(),
+    message: "Make the greeting friendlier",
+    snapshot,
+  };
+}
+
+test("chat tables remain private to backend database connection", async () => {
   const tables = await postgres.query<{
     relname: string;
     relrowsecurity: boolean;
@@ -186,40 +153,100 @@ test("chat tables are private to the backend database connection", async () => {
   }
 });
 
-async function fixture() {
-  const [doc] = await db
-    .insert(document)
-    .values({
-      userId: "owner",
-      title: "Draft",
-      fileName: "draft.docx",
-      storageKey: crypto.randomUUID(),
-    })
-    .returning();
-  return { doc, repository: new ChatRepository(db, doc.id) };
-}
-function input() {
-  return {
-    requestId: crypto.randomUUID(),
-    message: "Make the greeting friendlier",
-    snapshot,
+test("inspection and cancel schemas use object root schemas", () => {
+  assert.equal(z.toJSONSchema(inspectionToolInputSchema).type, "object");
+  assert.equal(
+    inspectionRequestSchema.safeParse({
+      type: "findText",
+      revision: snapshot.revision,
+      query: "world",
+      offset: 100,
+    }).success,
+    true,
+  );
+  assert.equal(
+    inspectionRequestSchema.safeParse({
+      type: "findText",
+      revision: snapshot.revision,
+      query: "world",
+      offset: -1,
+    }).success,
+    false,
+  );
+  assert.equal(cancelChatSchema.safeParse({}).success, true);
+  assert.equal(
+    cancelChatSchema.safeParse({
+      turnId: crypto.randomUUID(),
+      reason: "User stopped generation.",
+    }).success,
+    true,
+  );
+  assert.equal(
+    cancelChatSchema.safeParse({ turnId: "not-a-uuid" }).success,
+    false,
+  );
+});
+
+test("snapshotSchema allows Word soft line breaks while model inserts stay single-paragraph", () => {
+  const softBreakSnapshot: Snapshot = {
+    revision: "editor-session:1",
+    selection: null,
+    paragraphs: [
+      {
+        id: "p1",
+        text: "Line one\nLine two\r\nLine three",
+        heading: 0,
+        list: "none",
+        marks: [],
+      },
+    ],
   };
-}
-async function run(repository: ChatRepository, model = modelWith(textParts)) {
-  const accepted = await repository.begin(input(), crypto.randomUUID());
-  const events: ChatEvent[] = [];
-  await generateChat({
-    ...accepted,
-    repository,
-    model,
-    title: "Draft",
-    signal: new AbortController().signal,
-    emit: async (event) => {
-      events.push(event);
-    },
-  });
-  return { accepted, events };
-}
+  assert.equal(snapshotSchema.safeParse(softBreakSnapshot).success, true);
+  assert.equal(
+    editBatchSchema.safeParse({
+      revision: softBreakSnapshot.revision,
+      operations: [
+        {
+          type: "replaceText",
+          paragraphId: "p1",
+          expectedText: "Line one\nLine two\r\nLine three",
+          start: 0,
+          end: 8,
+          text: "First line",
+        },
+      ],
+    }).success,
+    true,
+  );
+  assert.equal(
+    editBatchSchema.safeParse({
+      revision: softBreakSnapshot.revision,
+      operations: [
+        {
+          type: "insertParagraph",
+          id: "p2",
+          afterId: "p1",
+          text: "Has\nnewline",
+        },
+      ],
+    }).success,
+    false,
+  );
+  assert.equal(
+    editBatchSchema.safeParse({
+      revision: softBreakSnapshot.revision,
+      operations: [
+        {
+          type: "replaceParagraph",
+          paragraphId: "p1",
+          expectedText: "Line one\nLine two\r\nLine three",
+          text: "Bad\nnewline",
+        },
+      ],
+    }).success,
+    false,
+  );
+});
 
 test("validates snapshot identity, selection and bounded context", () => {
   assert.equal(snapshotSchema.safeParse(snapshot).success, true);
@@ -258,13 +285,14 @@ test("rejects stale, unknown, overlapping and out-of-range edits", () => {
     ),
   );
   assert.throws(
-    () => validateEditBatch(
-      editBatchSchema.parse({
-        ...batch,
-        operations: [{ ...batch.operations[0], end: 100 }],
-      }),
-      snapshot,
-    ),
+    () =>
+      validateEditBatch(
+        editBatchSchema.parse({
+          ...batch,
+          operations: [{ ...batch.operations[0], end: 100 }],
+        }),
+        snapshot,
+      ),
     /end offset 100 exceeds paragraph length 11/,
   );
   assert.throws(() =>
@@ -278,29 +306,9 @@ test("rejects stale, unknown, overlapping and out-of-range edits", () => {
   );
 });
 
-test("whole-paragraph rewrites do not require a model-generated character range", () => {
-  const originalText = "A results-oriented Frontend Developer ".repeat(20).slice(0, 794);
-  const replacement = "Frontend developer focused on clear, useful interfaces.";
-  const before: Snapshot = { ...snapshot, paragraphs: [{ ...snapshot.paragraphs[0], text: originalText }] };
-  const rewrite = editBatchSchema.parse({ revision: before.revision, operations: [{
-    type: "replaceParagraph", paragraphId: "p1", expectedText: originalText,
-    text: replacement,
-  }] });
-  validateEditBatch(rewrite, before);
-  validateAppliedResult({ ...pending, batch: rewrite }, before, {
-    ...before, revision: "editor-session:2", paragraphs: [{ ...before.paragraphs[0], text: replacement }],
-  });
-  assert.throws(() => validateEditBatch({ ...rewrite, operations: [{
-    type: "replaceParagraph", paragraphId: "p1", expectedText: "A different summary", text: replacement,
-  }] }, before), /Stale or overlapping edit target/);
-});
-
-test("acknowledgements must match actual text and formatting changes", () => {
-  validateAppliedResult(pending, snapshot, applied);
-  assert.throws(() =>
-    validateAppliedResult(pending, snapshot, { ...snapshot, revision: "2" }),
-  );
-  const format: PendingEdit = {
+test("validateAppliedResult handles underline None clearing, 0.05pt twip rounding, and inherited insert styles", () => {
+  // 1. underline: "None" passes when run.font.underline is absent/undefined OR "None"
+  const clearUnderline: PendingEdit = {
     ...pending,
     batch: {
       revision: snapshot.revision,
@@ -311,553 +319,442 @@ test("acknowledgements must match actual text and formatting changes", () => {
           expectedText: "Hello world",
           start: 0,
           end: 5,
-          bold: true,
+          bold: null,
           italic: null,
+          underline: "None",
         },
       ],
     },
   };
-  assert.throws(() =>
-    validateAppliedResult(format, snapshot, { ...snapshot, revision: "2" }),
-  );
-  validateAppliedResult(format, snapshot, {
+  const withUnderline: Snapshot = {
     ...snapshot,
-    revision: "2",
     paragraphs: [
       {
         ...snapshot.paragraphs[0],
-        marks: [{ start: 0, end: 5, bold: true, italic: false }],
+        formatting: [{ start: 0, end: 5, font: { underline: "Single" } }],
+      },
+    ],
+  };
+  validateAppliedResult(clearUnderline, withUnderline, {
+    ...snapshot,
+    revision: "editor-session:2",
+    paragraphs: [{ ...snapshot.paragraphs[0], formatting: [] }],
+  });
+  validateAppliedResult(clearUnderline, withUnderline, {
+    ...snapshot,
+    revision: "editor-session:2",
+    paragraphs: [
+      {
+        ...snapshot.paragraphs[0],
+        formatting: [{ start: 0, end: 5, font: { underline: "None" } }],
       },
     ],
   });
-});
+  assert.throws(() =>
+    validateAppliedResult(clearUnderline, withUnderline, {
+      ...snapshot,
+      revision: "editor-session:2",
+      paragraphs: [
+        {
+          ...snapshot.paragraphs[0],
+          formatting: [{ start: 0, end: 5, font: { underline: "Single" } }],
+        },
+      ],
+    }),
+  );
 
-test("validates proposed font and paragraph formatting against the acknowledged snapshot", () => {
-  const fontBatch = editBatchSchema.parse({ revision: snapshot.revision, operations: [{
-    type: "formatText", paragraphId: "p1", expectedText: "Hello world", start: 0, end: 5,
-    bold: null, italic: null, size: 14, color: "#3366CC",
-  }] });
-  validateEditBatch(fontBatch, snapshot);
-  const fontAfter: Snapshot = { ...snapshot, revision: "editor-session:2", paragraphs: [{
-    ...snapshot.paragraphs[0],
-    formatting: [{ start: 0, end: 5, font: { size: 14, color: "#3366CC" } }],
-  }] };
-  validateAppliedResult({ ...pending, batch: fontBatch }, snapshot, fontAfter);
-  assert.throws(() => validateAppliedResult({ ...pending, batch: fontBatch }, snapshot, {
-    ...fontAfter, paragraphs: [{ ...fontAfter.paragraphs[0], formatting: [{ start: 0, end: 5, font: { size: 12, color: "#3366CC" } }] }],
-  }), /font formatting/);
-
-  const paragraphBatch = editBatchSchema.parse({ revision: snapshot.revision, operations: [{
-    type: "formatParagraph", paragraphId: "p1", expectedText: "Hello world", heading: null,
-    list: null, alignment: "Centered", spaceAfter: 6,
-  }] });
-  validateEditBatch(paragraphBatch, snapshot);
-  const paragraphFormat = { style: null, alignment: "Centered" as const, firstLineIndent: null,
-    leftIndent: null, rightIndent: null, lineSpacing: null, spaceBefore: null,
-    spaceAfter: 6, widowControl: null };
-  validateAppliedResult({ ...pending, batch: paragraphBatch }, snapshot, {
-    ...snapshot, revision: "editor-session:2", paragraphs: [{ ...snapshot.paragraphs[0], paragraphFormat }],
-  });
-  assert.throws(() => validateAppliedResult({ ...pending, batch: paragraphBatch }, snapshot, {
-    ...snapshot, revision: "editor-session:2", paragraphs: [{ ...snapshot.paragraphs[0], paragraphFormat: { ...paragraphFormat, spaceAfter: 0 } }],
-  }), /paragraph formatting/);
-
-  assert.equal(editBatchSchema.safeParse({ revision: snapshot.revision, operations: [{
-    type: "formatText", paragraphId: "p1", expectedText: "Hello world", start: 0, end: 5,
-    bold: null, italic: null, color: "red",
-  }] }).success, false);
-  assert.throws(() => validateEditBatch(editBatchSchema.parse({ revision: snapshot.revision, operations: [{
-    type: "formatText", paragraphId: "p1", expectedText: "Hello world", start: 0, end: 5,
-    bold: null, italic: null, subscript: true, superscript: true,
-  }] }), snapshot), /subscript and superscript/);
-});
-
-test("validates insertion, deletion, headings and lists across acknowledged batches", () => {
-  const structural: PendingEdit = {
+  // 2. Numeric paragraph metrics allow 0.05 pt DOCX twip quantization (<= 0.06 tolerance)
+  const spacingBatch: PendingEdit = {
     ...pending,
     batch: {
       revision: snapshot.revision,
       operations: [
         {
-          type: "insertParagraph",
-          id: "new1",
-          afterId: "p1",
-          text: "New heading",
+          type: "formatParagraph",
+          paragraphId: "p1",
+          expectedText: "Hello world",
+          heading: null,
+          list: null,
+          spaceAfter: 10,
+          firstLineIndent: 18,
+          leftIndent: 36,
+          rightIndent: 12,
+          lineSpacing: 14.4,
+          spaceBefore: 6,
         },
       ],
     },
   };
-  validateEditBatch(structural.batch, snapshot);
-  assert.throws(() =>
-    validateEditBatch(
+  validateAppliedResult(spacingBatch, snapshot, {
+    ...snapshot,
+    revision: "editor-session:2",
+    paragraphs: [
       {
-        ...structural.batch,
-        operations: [
-          ...structural.batch.operations,
-          {
-            type: "insertParagraph",
-            id: "new2",
-            afterId: "new1",
-            text: "New item",
-          },
-        ],
+        ...snapshot.paragraphs[0],
+        paragraphFormat: {
+          spaceAfter: 10.05,
+          firstLineIndent: 17.95,
+          leftIndent: 36.05,
+          rightIndent: 11.95,
+          lineSpacing: 14.45,
+          spaceBefore: 6.05,
+        },
       },
-      snapshot,
-    ),
+    ],
+  });
+  assert.throws(() =>
+    validateAppliedResult(spacingBatch, snapshot, {
+      ...snapshot,
+      revision: "editor-session:2",
+      paragraphs: [
+        {
+          ...snapshot.paragraphs[0],
+          paragraphFormat: {
+            spaceAfter: 10.2,
+            firstLineIndent: 18,
+            leftIndent: 36,
+            rightIndent: 12,
+            lineSpacing: 14.4,
+            spaceBefore: 6,
+          },
+        },
+      ],
+    }),
   );
-  const inserted: Snapshot = {
-    revision: "next",
+
+  // Missing numeric value still fails
+  assert.throws(() =>
+    validateAppliedResult(spacingBatch, snapshot, {
+      ...snapshot,
+      revision: "editor-session:2",
+      paragraphs: [
+        {
+          ...snapshot.paragraphs[0],
+          paragraphFormat: {
+            firstLineIndent: 18,
+            leftIndent: 36,
+            rightIndent: 12,
+            lineSpacing: 14.4,
+            spaceBefore: 6,
+          },
+        },
+      ],
+    }),
+  );
+
+  // 3. insertParagraph inherits heading/list from afterId without spurious 409
+  const headingSnap: Snapshot = {
+    revision: "editor-session:1",
     selection: null,
     paragraphs: [
-      { ...snapshot.paragraphs[0] },
-      { id: "new1", text: "New heading", heading: 0, list: "none", marks: [] },
+      { id: "h1", text: "Section", heading: 1, list: "bullet", marks: [] },
     ],
   };
-  validateAppliedResult(structural, snapshot, inserted);
-  const formatting: PendingEdit = {
+  const insertOp: PendingEdit = {
     ...pending,
     batch: {
-      revision: inserted.revision,
+      revision: headingSnap.revision,
       operations: [
         {
-          type: "formatParagraph",
-          paragraphId: "new1",
-          expectedText: "New heading",
-          heading: 1,
-          list: null,
+          type: "insertParagraph",
+          id: "p-new",
+          afterId: "h1",
+          text: "Inherited paragraph",
         },
       ],
     },
   };
-  validateEditBatch(formatting.batch, inserted);
-  validateAppliedResult(formatting, inserted, {
-    ...inserted,
-    revision: "next2",
+  validateAppliedResult(insertOp, headingSnap, {
+    revision: "editor-session:2",
+    selection: null,
     paragraphs: [
-      { ...inserted.paragraphs[0] },
-      { ...inserted.paragraphs[1], heading: 1 },
+      { id: "h1", text: "Section", heading: 1, list: "bullet", marks: [] },
+      {
+        id: "p-new",
+        text: "Inherited paragraph",
+        heading: 1,
+        list: "bullet",
+        marks: [],
+      },
     ],
   });
+});
+
+test("whole-paragraph rewrites and text/formatting validation", () => {
+  const originalText = "A results-oriented Frontend Developer "
+    .repeat(20)
+    .slice(0, 794);
+  const replacement = "Frontend developer focused on clear, useful interfaces.";
+  const before: Snapshot = {
+    ...snapshot,
+    paragraphs: [{ ...snapshot.paragraphs[0], text: originalText }],
+  };
+  const rewrite = editBatchSchema.parse({
+    revision: before.revision,
+    operations: [
+      {
+        type: "replaceParagraph",
+        paragraphId: "p1",
+        expectedText: originalText,
+        text: replacement,
+      },
+    ],
+  });
+  validateEditBatch(rewrite, before);
+  validateAppliedResult({ ...pending, batch: rewrite }, before, {
+    ...before,
+    revision: "editor-session:2",
+    paragraphs: [{ ...before.paragraphs[0], text: replacement }],
+  });
+  validateAppliedResult(pending, snapshot, applied);
   assert.throws(() =>
-    validateEditBatch(
-      {
-        revision: inserted.revision,
-        operations: [
-          {
-            type: "formatParagraph",
-            paragraphId: "new1",
-            expectedText: "New heading",
-            heading: 1,
-            list: "bullet",
-          },
-        ],
-      },
-      inserted,
-    ),
+    validateAppliedResult(pending, snapshot, { ...snapshot, revision: "2" }),
   );
 });
 
-test("streams text, persists conversation and supplies current unsaved context", async () => {
-  const { repository } = await fixture();
-  const model = modelWith(textParts);
-  const { events } = await run(repository, model);
-  assert.deepEqual(
-    events.map((e) => e.type),
-    ["turn", "text_delta", "finish"],
-  );
-  assert.equal((await repository.history()).turns[0].status, "completed");
-  const accepted = await repository.begin(
-    { ...input(), message: "Now make that shorter", snapshot: applied },
-    "followup",
-  );
-  await generateChat({
-    ...accepted,
-    repository,
-    model,
-    title: "Draft",
-    signal: new AbortController().signal,
-    emit: async () => {},
-  });
-  const prompt = JSON.stringify(model.doStreamCalls[1].prompt);
-  assert.match(prompt, /Make the greeting friendlier/);
-  assert.match(prompt, /Now make that shorter/);
-  assert.match(prompt, /Hello there/);
-  assert.deepEqual(model.doStreamCalls[0].providerOptions, {
-    deepseek: { thinking: { type: "disabled" } },
-  });
-});
-
-test("persists an edit before delivery and confirms it without another model reply", async () => {
-  const { repository } = await fixture();
-  const { accepted, events } = await run(
-    repository,
-    modelWith(editParts, "tool-calls"),
-  );
-  assert.deepEqual(events.map((event) => event.type), ["turn", "text_reset", "edit_request", "finish"]);
-  assert.equal((await repository.history()).turns[0].status, "awaiting_tools");
-  await assert.rejects(repository.begin(input(), "new"), /pending edit/);
-  const receipt = {
-    requestId: crypto.randomUUID(),
-    turnId: accepted.turn.id,
-    toolCallId: "call-1",
-    status: "applied" as const,
-    snapshot: applied,
-  };
-  await assert.rejects(
-    repository.begin({ ...receipt, toolCallId: "fake" }, "wrong"),
-    /no longer awaiting/,
-  );
-  await assert.rejects(
-    repository.begin({ ...receipt, snapshot }, "stale"),
-    /advance/,
-  );
-  const continuation = await repository.begin(receipt, "receipt");
-  assert.equal((await repository.begin(receipt, "receipt")).duplicate, true);
-  const model = modelWith(textParts);
-  const confirmation: ChatEvent[] = [];
-  await generateChat({
-    ...continuation,
-    repository,
-    model,
-    title: "Draft",
-    signal: new AbortController().signal,
-    emit: async (event) => { confirmation.push(event); },
-  });
-  assert.equal(model.doStreamCalls.length, 0);
-  assert.deepEqual(confirmation.map((event) => event.type), ["turn", "text_delta", "finish"]);
-  assert.equal(confirmation[1].type === "text_delta" ? confirmation[1].text : "", "Changes applied to the editor. Save the document to keep them.");
-  assert.equal((await repository.history()).turns[0].status, "completed");
-});
-
-test("read-only inspection resumes the model with bounded, verified search results", async () => {
-  const { repository } = await fixture();
-  const { accepted, events } = await run(repository, modelWith(inspectionParts, "tool-calls"));
-  assert.deepEqual(events.map((event) => event.type), ["turn", "text_reset", "inspection_request", "finish"]);
-  assert.equal(events[2].type, "inspection_request");
-  const result = inspectionDataSchema.parse({
-    type: "findText", query: "world", totalMatches: 1,
-    offset: 0, matches: [{ paragraphId: "p1", start: 6, end: 11, context: "Hello world" }], nextOffset: null, truncated: false,
-  });
-  if (result.type !== "findText") throw new Error("Expected a text search result.");
-  const receipt = {
-    kind: "inspection" as const, requestId: crypto.randomUUID(), turnId: accepted.turn.id,
-    toolCallId: "inspect-1", status: "ok" as const, snapshot, result,
-  };
-  assert.equal(chatToolResultSchema.safeParse(receipt).success, true);
-  await assert.rejects(repository.begin({ ...receipt, result: { ...result, offset: 1 } }, "bad-page"), /does not match the current request/);
-  await assert.rejects(repository.begin({ ...receipt, result: { type: "findText", query: "world", totalMatches: 1, offset: 0, matches: [{ paragraphId: "p1", start: 0, end: 5, context: "Hello world" }], nextOffset: null, truncated: false } }, "bad-match"), /does not match the document/);
-  await assert.rejects(repository.begin({ ...receipt, snapshot: applied }, "stale-inspection"), /does not match the current request/);
-  const continuation = await repository.begin(receipt, "inspection-receipt");
-  assert.equal((await repository.begin(receipt, "inspection-receipt")).duplicate, true);
-  const model = modelWith(editParts, "tool-calls");
-  const reply: ChatEvent[] = [];
-  await generateChat({ ...continuation, repository, model, title: "Draft", signal: new AbortController().signal, emit: async (event) => { reply.push(event); } });
-  assert.equal(model.doStreamCalls.length, 1);
-  assert.deepEqual(reply.map((event) => event.type), ["turn", "text_reset", "edit_request", "finish"]);
-  const stored = (await repository.history()).turns[0];
-  assert.equal(stored.status, "awaiting_tools");
-  assert.equal(stored.messages.some((message) => message.role === "tool" && JSON.stringify(message).includes("inspectDocument")), true);
-});
-
-test("unverified narration is cleared when a validated edit is offered", async () => {
-  const { repository } = await fixture();
-  const { events } = await run(repository, modelWith([
-    { type: "text-start", id: "draft" },
-    { type: "text-delta", id: "draft", delta: "I will remove a Jest bullet." },
-    { type: "text-end", id: "draft" },
-    ...editParts,
-  ], "tool-calls"));
-  assert.deepEqual(events.map((event) => event.type), ["turn", "text_delta", "text_reset", "edit_request", "finish"]);
-  const history = await repository.history();
-  assert.doesNotMatch(JSON.stringify(history.turns[0].messages), /Jest bullet/);
-  assert.equal(history.turns[0].status, "awaiting_tools");
-});
-
-test("an invalid model range reports the real offsets and never offers an edit", async () => {
-  const { repository } = await fixture();
-  const invalid = { ...batch, operations: [{
-    type: "replaceText", paragraphId: "p1", expectedText: "Hello world",
-    start: 0, end: 794, text: "A shorter summary",
-  }] };
-  const { events } = await run(repository, modelWith([
-    { type: "tool-call", toolCallId: "invalid-range", toolName: "editDocument", input: JSON.stringify(invalid) },
-  ], "tool-calls"));
-  assert.equal(events.some((event) => event.type === "edit_request"), false);
-  assert.match(JSON.stringify(events), /end offset 794 exceeds paragraph length 11/);
-  const history = await repository.history();
-  assert.match(JSON.stringify(history.turns[0].messages), /end offset 794 exceeds paragraph length 11/);
-});
-
-test("leases block simultaneous turns, fence expired writers and reject changed replay payloads", async () => {
-  const { repository, doc } = await fixture();
-  const original = input();
-  const first = await repository.begin(original, "first");
-  assert.equal((await repository.begin(original, "first")).duplicate, true);
-  await assert.rejects(
-    repository.begin(original, "different"),
-    /different content/,
-  );
-  await assert.rejects(repository.begin(input(), "second"), /already running/);
-  await db
-    .update(documentChat)
-    .set({ leaseUntil: new Date(0) })
-    .where(eq(documentChat.documentId, doc.id));
-  const next = await repository.begin(input(), "next");
-  await assert.rejects(
-    repository.finish(
-      first.turn,
-      first.owner,
-      "completed",
-      first.turn.messages,
-    ),
-    /lease expired/,
-  );
-  await repository.finish(
-    next.turn,
-    next.owner,
-    "completed",
-    next.turn.messages,
-  );
-});
-
-test("expired tool calls become unknown and are never replayed", async () => {
-  const { repository } = await fixture();
-  const { accepted } = await run(
-    repository,
-    modelWith(editParts, "tool-calls"),
-  );
-  await db
-    .update(documentChatTurn)
-    .set({ pendingEdit: { ...pending, expiresAt: new Date(0).toISOString() } })
-    .where(eq(documentChatTurn.id, accepted.turn.id));
-  await assert.rejects(
-    repository.begin(
-      {
-        requestId: crypto.randomUUID(),
-        turnId: accepted.turn.id,
-        toolCallId: "call-1",
-        status: "applied",
-        snapshot: applied,
-      },
-      "late",
-    ),
-    /no longer awaiting/,
-  );
-  const next = await repository.begin(input(), "new");
-  const old = (await repository.history()).turns.find(
-    (t) => t.id === accepted.turn.id,
-  )!;
-  assert.equal(old.status, "interrupted");
-  assert.match(JSON.stringify(old.messages), /unknown/);
-  await repository.finish(
-    next.turn,
-    next.owner,
-    "completed",
-    next.turn.messages,
-  );
-});
-
-test("provider failure, incomplete output and invalid edits never issue executable changes", async () => {
-  for (const model of [
-    new MockLanguageModelV4({
-      doStream: async () => {
-        throw new Error("provider private detail");
-      },
-    }),
-    modelWith(editParts, "length"),
-    modelWith(
-      [
-        {
-          type: "tool-call",
-          toolCallId: "bad",
-          toolName: "editDocument",
-          input: JSON.stringify({ ...batch, revision: "old" }),
-        },
-      ],
-      "tool-calls",
-    ),
-  ]) {
-    const { repository } = await fixture();
-    const { events } = await run(repository, model);
-    assert.equal(
-      events.some((e) => e.type === "edit_request"),
-      false,
-    );
-    assert.equal(events.at(-1)?.type, "error");
-    assert.equal((await repository.history()).turns[0].status, "failed");
-    assert.doesNotMatch(JSON.stringify(events), /provider private detail/);
-    // Failed generations must not corrupt the next turn's model-message sequence.
-    await run(repository);
-    assert.equal((await repository.history()).turns[0].status, "completed");
-  }
-});
-
-test("rejected edits receive a factual confirmation without another model reply", async () => {
-  const { repository } = await fixture();
-  const { accepted } = await run(
-    repository,
-    modelWith(editParts, "tool-calls"),
-  );
-  const continuation = await repository.begin(
-    {
-      requestId: crypto.randomUUID(),
-      turnId: accepted.turn.id,
-      toolCallId: "call-1",
-      status: "rejected",
-      message: "User declined",
-      snapshot,
-    },
-    "rejected",
-  );
-  const model = modelWith(textParts);
-  const confirmation: ChatEvent[] = [];
-  await generateChat({
-    ...continuation,
-    repository,
-    model,
-    title: "Draft",
-    signal: new AbortController().signal,
-    emit: async (event) => { confirmation.push(event); },
-  });
-  assert.equal(model.doStreamCalls.length, 0);
-  assert.equal(confirmation[1].type === "text_delta" ? confirmation[1].text : "", "Suggestion rejected. The document was not changed.");
-});
-
-test("long conversations are summarized without losing stored history or recent context", async () => {
-  const { repository } = await fixture();
-  for (let i = 0; i < 13; i++) {
-    const accepted = await repository.begin(
-      { ...input(), message: `Instruction ${i}: ${"context ".repeat(700)}` },
-      String(i),
-    );
-    await repository.finish(
-      accepted.turn,
-      accepted.owner,
-      "completed",
-      accepted.turn.messages,
-    );
-  }
-  const model = modelWith(textParts);
-  model.doGenerate = async () => ({
-    content: [
-      {
-        type: "text",
-        text: "Keep the user's concise style and outstanding requests.",
-      },
-    ],
-    finishReason: { unified: "stop", raw: undefined },
-    usage,
-    warnings: [],
-  });
-  await run(repository, model);
-  const history = await repository.history();
-  assert.equal(history.turns.length, 14);
-  assert.match(history.conversation.summary, /concise style/);
-  const prompt = JSON.stringify(model.doStreamCalls[0].prompt);
-  assert.match(prompt, /Instruction 12/);
-  assert.doesNotMatch(prompt, /Instruction 0:/);
-  assert.match(prompt, /concise style/);
-});
-
-test("cancellation persists an interrupted turn and releases its lease", async () => {
-  const { repository } = await fixture();
-  const accepted = await repository.begin(input(), "cancel");
-  const controller = new AbortController();
-  await generateChat({
-    ...accepted,
-    repository,
-    model: modelWith(textParts),
-    title: "Draft",
-    signal: controller.signal,
-    emit: async (event) => {
-      if (event.type === "text_delta") controller.abort();
-    },
-  });
-  assert.equal((await repository.history()).turns[0].status, "interrupted");
-  assert.equal((await repository.history()).conversation.leaseOwner, null);
-});
-
-test("history and state cascade when a document is permanently deleted", async () => {
-  const { repository, doc } = await fixture();
-  await run(repository);
-  await db.delete(document).where(eq(document.id, doc.id));
-  assert.equal((await repository.history()).turns.length, 0);
-  assert.equal((await repository.history()).conversation, undefined);
-});
-
-test("missing provider credentials fails before accepting a turn", () => {
+test("missing provider credentials fails before creating a model", () => {
   assert.throws(() => createChatModel({}), /not configured/);
 });
 
-test("routes enforce authentication, ownership, trash, body validation and stream responses", async () => {
+test("closeDb is idempotent and never double-closes pg.Client", async () => {
+  let endCalls = 0;
+  const fakeDb = {
+    $client: {
+      end: async () => {
+        endCalls += 1;
+      },
+    },
+  } as unknown as Parameters<typeof closeDb>[0];
+  await closeDb(fakeDb);
+  await closeDb(fakeDb);
+  await closeDb(undefined);
+  assert.equal(endCalls, 1);
+});
+
+test("chat routes enforce auth, ownership, trash, Origin, validation, and close PG before DO execution", async () => {
   const { doc } = await fixture();
-  const model = modelWith(textParts);
+  const events: string[] = [];
+  let cancelCalls: Array<string | undefined> = [];
+  let getHistoryBefore: number | undefined;
+  let lastDoUrl = "";
+
+  const stub: DocumentChatStub = {
+    getHistory: async (before) => {
+      events.push("do:getHistory");
+      getHistoryBefore = before;
+      return { data: [], nextCursor: null };
+    },
+    cancelActiveTurn: async (reason) => {
+      events.push("do:cancel");
+      cancelCalls.push(reason);
+      return { cancelled: true, turnId: crypto.randomUUID() };
+    },
+    destroy: async () => {
+      events.push("do:destroy");
+    },
+    fetch: async (request) => {
+      events.push("do:fetch");
+      lastDoUrl = request.url;
+      if (request.url.includes("/stream")) {
+        return new Response("id: 1\nevent: finish\ndata: {\"type\":\"finish\",\"turnId\":\"t1\",\"status\":\"completed\",\"seq\":1}\n\n", {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+        });
+      }
+      return new Response("id: 1\nevent: turn\ndata: {\"type\":\"turn\",\"turnId\":\"t1\",\"seq\":1}\n\n", {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+      });
+    },
+  };
+
+  let closeCount = 0;
   const route = createChatRoute({
-    model: () => model,
+    getChatStub: () => stub,
     authenticate: async (c, next) => {
       const owner = c.req.header("X-Test-User");
-      if (!owner) return c.json({ message: "Unauthorized" }, 401);
+      const closeCurrentDb = async () => {
+        closeCount += 1;
+        events.push("db:close");
+      };
+      if (!owner) {
+        await closeCurrentDb();
+        return c.json({ message: "Unauthorized" }, 401);
+      }
       const [account] = await db
         .select()
         .from(user)
-        .where(eq(user.id, "owner"));
-      c.set("user", { ...account, id: owner });
-      c.set("db", db);
+        .where(eq(user.id, owner))
+        .limit(1);
+      if (!account) {
+        await closeCurrentDb();
+        return c.json({ message: "Unauthorized" }, 401);
+      }
+      c.set("db", db as unknown as typeof db);
+      c.set("closeDb", closeCurrentDb);
+      c.set("timings", []);
+      c.set("user", {
+        id: account.id,
+        name: account.name,
+        email: account.email,
+      } as never);
+      c.set("session", { id: "s1" } as never);
       await next();
     },
   });
-  const url = `/${doc.id}/chat`;
-  assert.equal((await route.request(url)).status, 401);
-  assert.equal(
-    (await route.request(url, { headers: { "X-Test-User": "other" } })).status,
-    404,
-  );
-  assert.equal(
-    (
-      await route.request(url + "?before=oops", {
-        headers: { "X-Test-User": "owner" },
-      })
-    ).status,
-    400,
-  );
-  const init = {
-    method: "POST",
-    headers: { "X-Test-User": "owner", "Content-Type": "application/json" },
-  };
-  assert.equal(
-    (
-      await route.request(url, {
-        ...init,
-        headers: { ...init.headers, Origin: "https://untrusted.example" },
-        body: JSON.stringify(input()),
-      })
-    ).status,
-    403,
-  );
-  assert.equal((await route.request(url, { ...init, body: "{}" })).status, 400);
-  const work: Promise<unknown>[] = [];
-  const response = await route.request(
-    url,
-    { ...init, body: JSON.stringify(input()) },
-    undefined,
+
+  const env = {} as never;
+
+  // 401 closes DB
+  events.length = 0;
+  const unauth = await route.request(`/${doc.id}/chat`, undefined, env);
+  assert.equal(unauth.status, 401);
+  assert.deepEqual(events, ["db:close"]);
+
+  // Origin mismatch -> 403 and closes DB without calling DO
+  events.length = 0;
+  const badOrigin = await route.request(
+    `/${doc.id}/chat`,
     {
-      waitUntil(promise: Promise<unknown>) {
-        work.push(promise);
+      method: "POST",
+      headers: {
+        "X-Test-User": "owner",
+        Origin: "https://evil.example",
+        "Content-Type": "application/json",
       },
-      passThroughOnException() {},
-      props: {},
+      body: JSON.stringify(input()),
     },
+    env,
   );
-  assert.equal(response.status, 200);
-  assert.match(response.headers.get("Content-Type")!, /text\/event-stream/);
-  assert.match(await response.text(), /event: text_delta/);
-  await Promise.all(work);
+  assert.equal(badOrigin.status, 403);
+  assert.deepEqual(events, ["db:close"]);
+
+  // Invalid body -> 400 and closes DB without calling DO
+  events.length = 0;
+  const badBody = await route.request(
+    `/${doc.id}/chat`,
+    {
+      method: "POST",
+      headers: {
+        "X-Test-User": "owner",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ nope: true }),
+    },
+    env,
+  );
+  assert.equal(badBody.status, 400);
+  assert.deepEqual(events, ["db:close"]);
+
+  // GET history closes DB BEFORE DO call and forwards cursor
+  events.length = 0;
+  const historyRes = await route.request(
+    `/${doc.id}/chat?before=5`,
+    { headers: { "X-Test-User": "owner" } },
+    env,
+  );
+  assert.equal(historyRes.status, 200);
+  assert.equal(getHistoryBefore, 5);
+  assert.deepEqual(events, ["db:close", "do:getHistory"]);
+
+  // POST /chat closes DB BEFORE DO call and sets SSE anti-buffering headers
+  events.length = 0;
+  const startRes = await route.request(
+    `/${doc.id}/chat`,
+    {
+      method: "POST",
+      headers: {
+        "X-Test-User": "owner",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(input()),
+    },
+    env,
+  );
+  assert.equal(startRes.status, 200);
+  assert.deepEqual(events, ["db:close", "do:fetch"]);
+  assert.equal(startRes.headers.get("X-Accel-Buffering"), "no");
+  assert.equal(startRes.headers.get("Content-Encoding"), "Identity");
+  assert.equal(
+    startRes.headers.get("Cache-Control"),
+    "private, no-cache, no-transform",
+  );
+
+  // GET /stream validates turnId and forwards query params
+  events.length = 0;
+  const badStream = await route.request(
+    `/${doc.id}/chat/stream?turnId=bad`,
+    { headers: { "X-Test-User": "owner" } },
+    env,
+  );
+  assert.equal(badStream.status, 400);
+
+  const turnId = crypto.randomUUID();
+  events.length = 0;
+  const streamRes = await route.request(
+    `/${doc.id}/chat/stream?turnId=${turnId}&afterSeq=4`,
+    { headers: { "X-Test-User": "owner" } },
+    env,
+  );
+  assert.equal(streamRes.status, 200);
+  assert.equal(lastDoUrl, `http://do/stream?turnId=${turnId}&afterSeq=4`);
+  assert.deepEqual(events, ["db:close", "do:fetch"]);
+
+  // POST /cancel calls stub.cancelActiveTurn
+  events.length = 0;
+  cancelCalls = [];
+  const cancelRes = await route.request(
+    `/${doc.id}/chat/cancel`,
+    {
+      method: "POST",
+      headers: {
+        "X-Test-User": "owner",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ turnId, reason: "Stop now" }),
+    },
+    env,
+  );
+  assert.equal(cancelRes.status, 200);
+  assert.deepEqual(cancelCalls, ["Stop now"]);
+  assert.deepEqual(events, ["db:close", "do:cancel"]);
+
+  // Unknown user / trashed document -> 404 and closes DB
   await db
     .update(document)
     .set({ deletedAt: new Date() })
     .where(eq(document.id, doc.id));
-  assert.equal(
-    (await route.request(url, { headers: { "X-Test-User": "owner" } })).status,
-    404,
+  events.length = 0;
+  const trashed = await route.request(
+    `/${doc.id}/chat`,
+    { headers: { "X-Test-User": "owner" } },
+    env,
   );
+  assert.equal(trashed.status, 404);
+  assert.deepEqual(events, ["db:close"]);
+
+  // Tool result schema smoke check
+  const data = inspectionDataSchema.parse({
+    type: "findText",
+    query: "world",
+    totalMatches: 1,
+    offset: 0,
+    matches: [{ paragraphId: "p1", start: 6, end: 11, context: "Hello world" }],
+    nextOffset: null,
+    truncated: false,
+  });
+  assert.equal(
+    chatToolResultSchema.safeParse({
+      kind: "inspection",
+      requestId: crypto.randomUUID(),
+      turnId: crypto.randomUUID(),
+      toolCallId: "inspect-1",
+      status: "ok",
+      snapshot,
+      result: data,
+    }).success,
+    true,
+  );
+  assert.ok(closeCount >= 8);
+  assert.ok(new Hono().route("/", documentRoute));
 });

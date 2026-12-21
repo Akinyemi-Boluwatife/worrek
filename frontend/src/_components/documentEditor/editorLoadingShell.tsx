@@ -9,7 +9,7 @@ export function EditorLoadingShell() {
       <span className="sr-only" role="status">
         Opening document…
       </span>
-      <header className="grid h-11 shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-4 border-b border-[#e3e6eb] bg-white px-[18px] max-[950px]:grid-cols-[minmax(0,1fr)_auto]">
+      <header className="grid h-11 shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-4 border-b border-[#e3e6eb] bg-white px-[18px] max-[950px]:grid-cols-[minmax(0,1fr)_auto] max-[650px]:gap-2 max-[650px]:px-2.5">
         <div className="flex min-w-0 items-center gap-2.5">
           <Link
             href="/documents"
@@ -67,7 +67,7 @@ export function EditorLoadingShell() {
         </div>
       </header>
       <div
-        className="flex h-8 shrink-0 items-center gap-4 border-b border-[#e7eaf0] bg-white px-4 motion-safe:animate-pulse"
+        className="flex h-8 shrink-0 items-center gap-4 overflow-x-auto border-b border-[#e7eaf0] bg-white px-4 motion-safe:animate-pulse"
         aria-hidden="true"
       >
         {[40, 32, 36, 44, 28].map((width) => (
@@ -88,8 +88,8 @@ export function EditorLoadingShell() {
         <span className="h-6 w-28 rounded bg-[#e8ebf0] max-[650px]:hidden" />
         <span className="h-6 w-20 rounded bg-[#e8ebf0] max-[950px]:hidden" />
       </div>
-      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_420px] bg-[#f7f8fa] max-[1200px]:grid-cols-[minmax(0,1fr)_360px] max-[950px]:grid-cols-[minmax(0,1fr)_300px] max-[650px]:grid-cols-1 max-[650px]:grid-rows-[auto_auto] max-[650px]:overflow-y-auto">
-        <main className="flex min-h-0 min-w-0 flex-col max-[650px]:h-[60dvh]">
+      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_420px] grid-rows-[minmax(0,1fr)] bg-[#f7f8fa] max-[1200px]:grid-cols-[minmax(0,1fr)_360px] max-[950px]:grid-cols-[minmax(0,1fr)_290px] max-[650px]:grid-cols-1 max-[650px]:grid-rows-[auto_auto] max-[650px]:overflow-y-auto">
+        <main className="flex min-h-0 min-w-0 flex-col max-[650px]:h-[58dvh] max-[650px]:min-h-[340px]">
           <div
             className="h-6 shrink-0 border-b border-[#e3e6eb] bg-white"
             aria-hidden="true"
@@ -108,30 +108,43 @@ export function EditorLoadingShell() {
             </div>
           </div>
           <div
-            className="flex h-7 shrink-0 items-center gap-6 border-t border-[#e3e6eb] bg-white px-4 text-[11px] text-muted"
+            className="flex h-7 shrink-0 items-center gap-3 border-t border-[#e3e6eb] bg-white px-4 text-[11px] text-muted sm:gap-6"
             aria-hidden="true"
           >
             <span className="h-3 w-12 rounded bg-[#e8ebf0]" />
-            <span>English (US)</span>
+            <span className="max-[480px]:hidden">English (US)</span>
+            <span className="ml-auto h-3 w-14 rounded bg-[#e8ebf0]" />
           </div>
         </main>
-        <aside className="flex min-h-0 min-w-0 flex-col border-l border-[#e3e6eb] bg-white max-[650px]:min-h-[420px] max-[650px]:border-l-0 max-[650px]:border-t">
-          <div className="flex min-h-16 items-center border-b border-[#e9edf2] px-[15px] text-[13px] font-semibold text-[#293547]">
-            AI Assistant
+        <aside className="flex min-h-0 min-w-0 flex-col border-l border-[#e3e6eb] bg-white max-[650px]:h-[62dvh] max-[650px]:min-h-[420px] max-[650px]:border-l-0 max-[650px]:border-t">
+          <div className="flex h-12 shrink-0 items-center gap-2 border-b border-[#e2e8f0] px-4">
+            <span
+              className="size-2 rounded-full bg-[#3b82f6]"
+              aria-hidden="true"
+            />
+            <span className="text-[13px] font-semibold text-slate-900">
+              Document Assistant
+            </span>
           </div>
           <div
-            className="flex-1 p-[15px] motion-safe:animate-pulse"
+            className="flex flex-1 flex-col gap-3 p-4 motion-safe:animate-pulse"
             aria-hidden="true"
           >
-            <div className="max-w-80 space-y-3 rounded-xl border border-[#e1e7ef] p-4">
-              <div className="h-4 w-24 rounded bg-[#e8ebf0]" />
-              <div className="h-3 w-36 rounded bg-[#e8ebf0]" />
-              <div className="h-3 w-full rounded bg-[#eef1f4]" />
-              <div className="h-12 rounded-lg bg-[#f5f7fa]" />
+            <div className="space-y-2">
+              <div className="h-3 w-[85%] rounded bg-[#edf0f4]" />
+              <div className="h-3 w-[70%] rounded bg-[#edf0f4]" />
+            </div>
+            <div className="ml-auto h-10 w-[72%] rounded-2xl bg-[#eef3ff]" />
+            <div className="space-y-2">
+              <div className="h-3 w-[90%] rounded bg-[#edf0f4]" />
+              <div className="h-3 w-[60%] rounded bg-[#edf0f4]" />
             </div>
           </div>
-          <div className="border-t border-[#e8edf3] p-3" aria-hidden="true">
-            <div className="h-24 rounded-[11px] border border-[#dfe6ef] bg-[#fbfcfe]" />
+          <div
+            className="border-t border-[#e2e8f0] bg-white px-4 pb-3 pt-2.5"
+            aria-hidden="true"
+          >
+            <div className="h-24 rounded-2xl border border-[#e2e8f0] bg-[#f8fafc]" />
           </div>
         </aside>
       </div>
