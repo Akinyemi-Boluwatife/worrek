@@ -229,6 +229,18 @@ function authoredParagraphFormat(
   };
 }
 
+type CachedParagraph = {
+  numberingRoot: unknown;
+  rawId: string;
+  data: Omit<ChatParagraph, "id">;
+};
+
+type CachedSnapshot = {
+  revision: number;
+  paragraphs: ChatParagraph[];
+  paragraphIds: Set<string>;
+};
+
 export class ChatEditor {
   private readonly editor: DocxEditorInstance;
   private readonly host: AutomationHost;
@@ -236,6 +248,8 @@ export class ChatEditor {
   private readonly aliases = new Map<string, string>();
   private readonly handles = new Map<string, Handle>();
   private readonly canonicalToPublic = new Map<string, string>();
+  private paragraphCache = new WeakMap<object, CachedParagraph>();
+  private snapshotCache: CachedSnapshot | null = null;
   private body: Handle | null = null;
 
   constructor(editor: DocxEditorInstance, host?: AutomationHost) {
@@ -244,6 +258,10 @@ export class ChatEditor {
   }
 
   dispose() {
+    this.snapshotCache = null;
+    this.paragraphCache = new WeakMap();
+    this.handles.clear();
+    this.canonicalToPublic.clear();
     this.host.dispose();
   }
 
@@ -272,10 +290,37 @@ export class ChatEditor {
     return body.handle;
   }
 
+  private readSelection(
+    surface: NonNullable<DocxEditorInstance["surface"]>,
+    paragraphIds: Set<string>,
+  ): ChatSnapshot["selection"] {
+    const selection = surface.state().selection;
+    const start = selection.anchor;
+    const end = selection.head;
+    if (start.paragraphId !== end.paragraphId) return null;
+    const paragraphId =
+      this.canonicalToPublic.get(start.paragraphId) ?? start.paragraphId;
+    if (!paragraphIds.has(paragraphId)) return null;
+    return {
+      paragraphId,
+      start: Math.min(start.offset, end.offset),
+      end: Math.max(start.offset, end.offset),
+    };
+  }
+
   snapshot(): ChatSnapshot {
     this.editor.surface?.flushPendingInput();
     const surface = this.editor.surface;
     if (!surface) throw new Error("The document is not ready yet.");
+    const revision = this.editor.getDocumentHandle().revision;
+    if (this.snapshotCache && this.snapshotCache.revision === revision) {
+      return {
+        revision: `${this.sessionId}:${revision}`,
+        paragraphs: this.snapshotCache.paragraphs,
+        selection: this.readSelection(surface, this.snapshotCache.paragraphIds),
+      };
+    }
+
     const body = this.getBody();
     const collection = this.value({ op: "getParagraphs", body });
     if (collection.kind !== "handles")
@@ -286,12 +331,27 @@ export class ChatEditor {
     const tree = storyParagraphs(bodyNode);
     if (tree.length !== collection.handles.length)
       throw new Error("Document paragraphs could not be matched safely.");
-    const numbering = buildNumberingIndex(surface.session.numberingRoot());
+    const numberingRoot = surface.session.numberingRoot();
+    let numbering: ReturnType<typeof buildNumberingIndex> | null = null;
     const paragraphs: ChatParagraph[] = [];
+    const paragraphIds = new Set<string>();
     this.handles.clear();
     this.canonicalToPublic.clear();
 
     for (const [index, handle] of collection.handles.entries()) {
+      const node = tree[index];
+      if (!node || node.kind !== "paragraph")
+        throw new Error("Could not locate a document paragraph.");
+      const cached = this.paragraphCache.get(node);
+      if (cached && cached.numberingRoot === numberingRoot) {
+        const id = this.aliases.get(cached.rawId) ?? cached.rawId;
+        this.handles.set(id, handle);
+        this.canonicalToPublic.set(node.id, id);
+        paragraphIds.add(id);
+        paragraphs.push({ id, ...cached.data });
+        continue;
+      }
+
       const idValue = this.value({ op: "getParagraphId", paragraph: handle });
       const textValue = this.value({
         op: "getText",
@@ -311,17 +371,19 @@ export class ChatEditor {
       }
       const id = this.aliases.get(idValue.text) ?? idValue.text;
       this.handles.set(id, handle);
-      const node = tree[index];
-      if (!node || node.kind !== "paragraph")
-        throw new Error("Could not locate a document paragraph.");
       this.canonicalToPublic.set(node.id, id);
+      paragraphIds.add(id);
       const properties = node.children.find(
         (child) => child.kind === "paragraphProperties",
       );
       const reference = properties ? readNumPr([properties]) : null;
-      const level = reference
-        ? resolveNumberingLevel(numbering, reference.numId, reference.ilvl)
-        : null;
+      if (reference && !numbering) {
+        numbering = buildNumberingIndex(numberingRoot);
+      }
+      const level =
+        reference && numbering
+          ? resolveNumberingLevel(numbering, reference.numId, reference.ilvl)
+          : null;
       const list = level
         ? level.level.numFmt === "bullet"
           ? "bullet"
@@ -393,38 +455,27 @@ export class ChatEditor {
             font: authored,
           });
       }
-      paragraphs.push({
-        id,
+      const data: Omit<ChatParagraph, "id"> = {
         text: textValue.text,
         heading,
         list,
         marks,
         formatting,
         paragraphFormat: authoredParagraphFormat(formatValue.format),
+      };
+      this.paragraphCache.set(node, {
+        numberingRoot,
+        rawId: idValue.text,
+        data,
       });
+      paragraphs.push({ id, ...data });
     }
 
-    const selection = surface.state().selection;
-    const start = selection.anchor;
-    const end = selection.head;
-    const selected =
-      start.paragraphId === end.paragraphId
-        ? {
-            paragraphId:
-              this.canonicalToPublic.get(start.paragraphId) ??
-              start.paragraphId,
-            start: Math.min(start.offset, end.offset),
-            end: Math.max(start.offset, end.offset),
-          }
-        : null;
+    this.snapshotCache = { revision, paragraphs, paragraphIds };
     return {
-      revision: `${this.sessionId}:${this.editor.getDocumentHandle().revision}`,
+      revision: `${this.sessionId}:${revision}`,
       paragraphs,
-      selection:
-        selected &&
-        paragraphs.some((paragraph) => paragraph.id === selected.paragraphId)
-          ? selected
-          : null,
+      selection: this.readSelection(surface, paragraphIds),
     };
   }
 
@@ -860,9 +911,11 @@ export class ChatEditor {
           this.aliases.set(id.text, entry.id);
         }
       }
+      this.snapshotCache = null;
       const snapshot = this.snapshot();
       return { status: "applied", snapshot };
     } catch (error) {
+      this.snapshotCache = null;
       return {
         status: "failed",
         snapshot: this.snapshot(),

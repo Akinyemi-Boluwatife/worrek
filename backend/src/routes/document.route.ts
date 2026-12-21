@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 
 import { document } from "../db/schema";
+import type { DocumentChatDO } from "../durable-objects/documentChat.do";
 import {
   requireAuth,
   type AuthVariables,
@@ -20,7 +21,19 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 type Bindings = {
   HYPERDRIVE: Hyperdrive;
   DOCUMENTS_BUCKET: R2Bucket;
+  DOCUMENT_CHAT: DurableObjectNamespace<DocumentChatDO>;
 };
+
+function runInBackground(
+  c: { executionCtx: { waitUntil(promise: Promise<unknown>): void } },
+  task: Promise<unknown>,
+) {
+  try {
+    c.executionCtx.waitUntil(task);
+  } catch {
+    void task;
+  }
+}
 
 export const documentRoute = new Hono<{
   Bindings: Bindings;
@@ -243,7 +256,17 @@ documentRoute.post("/:id/trash", requireAuth, async (c) => {
       .set({ deletedAt: new Date() })
       .where(and(eq(document.id, id), eq(document.userId, c.get("user").id), isNull(document.deletedAt)))
       .returning({ id: document.id });
-    return updated ? c.json({ data: updated }) : c.json({ message: "Document not found." }, 404);
+    if (updated) {
+      const stub = c.env.DOCUMENT_CHAT?.getByName(id);
+      if (stub) {
+        runInBackground(
+          c,
+          stub.cancelActiveTurn("Document moved to Trash.").catch(() => {}),
+        );
+      }
+      return c.json({ data: updated });
+    }
+    return c.json({ message: "Document not found." }, 404);
   } catch (error) {
     console.error("POST /api/documents/:id/trash failed", error);
     return c.json({ message: "Failed to move document to Trash." }, 500);
@@ -285,6 +308,12 @@ documentRoute.delete("/:id", requireAuth, async (c) => {
     await c.env.DOCUMENTS_BUCKET.delete(saved.storageKey).catch((error) => {
       console.error("Deleted document file cleanup failed", error);
     });
+    const stub = c.env.DOCUMENT_CHAT?.getByName(id);
+    if (stub) {
+      await stub.destroy().catch((error) => {
+        console.error("Deleted document chat cleanup failed", error);
+      });
+    }
     return c.json({ data: removed });
   } catch (error) {
     console.error("DELETE /api/documents/:id failed", error);

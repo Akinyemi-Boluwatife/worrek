@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ModelMessage } from "ai";
 
 export const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 export const GENERATION_TIMEOUT_MS = 90_000;
@@ -14,6 +15,7 @@ const text = z
     (value) => !/[\r\n]/.test(value),
     "Use separate paragraphs for newlines.",
   );
+const snapshotParagraphText = z.string().max(200_000);
 const heading = z.number().int().min(0).max(6);
 const list = z.enum(["none", "bullet", "number"]);
 const color = z.string().regex(/^#[0-9A-Fa-f]{6}$/, "Use #RRGGBB.");
@@ -105,7 +107,7 @@ export const snapshotSchema = z
         z
           .object({
             id: identifier,
-            text,
+            text: snapshotParagraphText,
             heading,
             list,
             marks: z.array(mark).max(10_000),
@@ -181,7 +183,7 @@ export const snapshotSchema = z
 
 const target = {
   paragraphId: identifier,
-  expectedText: text.describe(
+  expectedText: snapshotParagraphText.describe(
     "Exact complete paragraph text from the current snapshot.",
   ),
 };
@@ -473,6 +475,88 @@ export type TurnStatus =
   | "failed"
   | "interrupted";
 
+export type ChatEvent =
+  | { type: "turn"; turnId: string; seq?: number }
+  | { type: "text_delta"; text: string; seq?: number }
+  | { type: "text_reset"; turnId: string; seq?: number }
+  | { type: "edit_request"; turnId: string; edit: PendingEdit; seq?: number }
+  | {
+      type: "inspection_request";
+      turnId: string;
+      inspection: PendingInspection;
+      seq?: number;
+    }
+  | {
+      type: "finish";
+      turnId: string;
+      status: "completed" | "awaiting_tools";
+      seq?: number;
+    }
+  | { type: "error"; turnId: string; message: string; seq?: number };
+
+export type QueuedIntent = {
+  rootToolCallId: string;
+  remainingOps: unknown[];
+  batchIndex: number;
+  totalBatches: number;
+  appliedSummaries: string[];
+  originalOps: unknown[];
+  conflictRetries: number;
+};
+
+export type StoredChatTurn = {
+  id: string;
+  sequence: number;
+  status: TurnStatus;
+  messages: ModelMessage[];
+  snapshot: Snapshot | null;
+  pendingEdit: PendingTool | null;
+  intentQueue: QueuedIntent | null;
+  stepCount: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ChatMetaState = {
+  summary: string;
+  summarizedThrough: number;
+  activeTurnId: string | null;
+};
+
+export const cancelChatSchema = z
+  .object({
+    turnId: z.uuid().optional(),
+    reason: z.string().max(200).optional(),
+  })
+  .strict();
+
+export function toolMessage(
+  toolCallId: string,
+  status: string,
+  message?: string,
+  toolName: "editDocument" | "inspectDocument" = "editDocument",
+  result?: InspectionResult["result"],
+): ModelMessage {
+  return {
+    role: "tool",
+    content: [
+      {
+        type: "tool-result",
+        toolCallId,
+        toolName,
+        output: {
+          type: "json",
+          value: {
+            status,
+            message: message ?? "",
+            ...(result ? { result } : {}),
+          },
+        },
+      },
+    ],
+  };
+}
+
 export class ChatError extends Error {
   constructor(
     public status: 400 | 404 | 409 | 413 | 503,
@@ -605,7 +689,9 @@ export function validateAppliedResult(
 ): void {
   if (before.revision === after.revision)
     throw new ChatError(409, "Applied edits must advance the editor revision.");
-  const expected = before.paragraphs.map((p) => ({ ...p }));
+  const expected: Array<
+    Snapshot["paragraphs"][number] & { inheritedStyle?: boolean }
+  > = before.paragraphs.map((p) => ({ ...p }));
   for (const op of pending.batch.operations) {
     if (op.type === "insertParagraph") {
       const index =
@@ -618,6 +704,7 @@ export function validateAppliedResult(
         heading: 0,
         list: "none",
         marks: [],
+        inheritedStyle: true,
       });
       continue;
     }
@@ -643,8 +730,31 @@ export function validateAppliedResult(
         "spaceAfter",
         "widowControl",
       ] as const;
+      const numericKeys = new Set<string>([
+        "firstLineIndent",
+        "leftIndent",
+        "rightIndent",
+        "lineSpacing",
+        "spaceBefore",
+        "spaceAfter",
+      ]);
       for (const key of keys) {
-        if (op[key] !== undefined && actual?.paragraphFormat?.[key] !== op[key])
+        const requested = op[key];
+        if (requested === undefined) continue;
+        const actualValue = actual?.paragraphFormat?.[key];
+        if (numericKeys.has(key) && typeof requested === "number") {
+          if (
+            typeof actualValue !== "number" ||
+            Math.abs(actualValue - requested) > 0.06
+          ) {
+            throw new ChatError(
+              409,
+              "Editor paragraph formatting does not match the pending edit.",
+            );
+          }
+          continue;
+        }
+        if (actualValue !== requested)
           throw new ChatError(
             409,
             "Editor paragraph formatting does not match the pending edit.",
@@ -684,14 +794,22 @@ export function validateAppliedResult(
       for (const key of fontKeys) {
         const requested = op[key];
         if (requested === undefined) continue;
-        if (!actual?.formatting)
+        const isCleared =
+          requested === null ||
+          requested === false ||
+          (key === "underline" && requested === "None");
+        if (!actual?.formatting) {
+          if (key === "underline" && requested === "None") continue;
           throw new ChatError(
             409,
             "Editor font formatting could not be verified.",
           );
+        }
         const matches = (
           value: string | number | boolean | null | undefined,
         ) => {
+          if (key === "underline" && requested === "None")
+            return value === undefined || value === null || value === "None";
           if (
             typeof requested === "string" &&
             key !== "name" &&
@@ -706,7 +824,7 @@ export function validateAppliedResult(
             requested
           );
         };
-        if (requested === null || requested === false) {
+        if (isCleared) {
           if (
             actual.formatting.some(
               (run) =>
@@ -749,8 +867,8 @@ export function validateAppliedResult(
       return (
         p.id !== actual.id ||
         p.text !== actual.text ||
-        p.heading !== actual.heading ||
-        p.list !== actual.list
+        (!p.inheritedStyle &&
+          (p.heading !== actual.heading || p.list !== actual.list))
       );
     })
   )

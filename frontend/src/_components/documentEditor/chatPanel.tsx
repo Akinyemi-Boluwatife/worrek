@@ -9,6 +9,7 @@ import {
   type PendingChatInspection,
 } from "@/_lib/chatEditor";
 import {
+  cancelChat,
   displayHistory,
   getChatHistory,
   inspectionResultBody,
@@ -153,8 +154,10 @@ export function ChatPanel({
   const adapter = useRef<ChatEditor | null>(null);
   const controller = useRef<AbortController | null>(null);
   const streamMessage = useRef<{ turnId: string; id: string } | null>(null);
+  const activeTurnId = useRef<string | null>(null);
   const autoApproval = useRef<string | null>(null);
   const autoInspection = useRef<string | null>(null);
+  const userStopped = useRef(false);
   const bottom = useRef<HTMLDivElement>(null);
   const [messages, setMessages] = useState<ChatDisplay[]>([]);
   const [pending, setPending] = useState<Pending | null>(null);
@@ -267,6 +270,7 @@ export function ChatPanel({
     if (event.type === "turn") {
       const id = crypto.randomUUID();
       streamMessage.current = { turnId: event.turnId, id };
+      activeTurnId.current = event.turnId;
       setMessages((current) => [
         ...current,
         { id, role: "assistant", text: "" },
@@ -301,6 +305,7 @@ export function ChatPanel({
       });
     } else if (event.type === "finish") {
       streamMessage.current = null;
+      activeTurnId.current = null;
     }
   }
 
@@ -336,6 +341,8 @@ export function ChatPanel({
     ]);
     const abort = new AbortController();
     controller.current = abort;
+    activeTurnId.current = null;
+    userStopped.current = false;
     try {
       await streamChat(
         documentId,
@@ -345,13 +352,84 @@ export function ChatPanel({
         onEvent,
       );
     } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : "Chat could not finish.",
-      );
+      if (!userStopped.current && !abort.signal.aborted) {
+        setError(
+          cause instanceof Error ? cause.message : "Chat could not finish.",
+        );
+      }
       await refreshHistory().catch(() => {});
     } finally {
+      userStopped.current = false;
+      activeTurnId.current = null;
       controller.current = null;
       setBusy(false);
+    }
+  }
+
+  async function stop() {
+    if (!documentId || !controller.current) return;
+    const turnId = activeTurnId.current ?? streamMessage.current?.turnId ?? undefined;
+    userStopped.current = true;
+    controller.current.abort();
+    streamMessage.current = null;
+    activeTurnId.current = null;
+    try {
+      await cancelChat(documentId, turnId);
+    } catch {
+      // Turn may already have finished on the server.
+    }
+    await refreshHistory().catch(() => {});
+  }
+
+  async function dismissPending() {
+    if (!documentId || busy) return;
+    const turnId = pending?.turnId;
+    setError("");
+    let cancelError: string | null = null;
+    try {
+      await cancelChat(documentId, turnId);
+    } catch (cause) {
+      cancelError =
+        cause instanceof Error
+          ? cause.message
+          : "Could not cancel the pending suggestion.";
+    }
+    setPending(null);
+    setReceipt(null);
+    const latest = await refreshHistory().catch(() => undefined);
+    if (
+      cancelError &&
+      latest &&
+      latest.id === turnId &&
+      latest.status === "awaiting_tools"
+    ) {
+      setError(cancelError);
+    }
+  }
+
+  async function cancelInspection() {
+    if (!documentId || busy) return;
+    const turnId = pendingInspection?.turnId;
+    setError("");
+    let cancelError: string | null = null;
+    try {
+      await cancelChat(documentId, turnId);
+    } catch (cause) {
+      cancelError =
+        cause instanceof Error
+          ? cause.message
+          : "Could not cancel the pending inspection.";
+    }
+    setPendingInspection(null);
+    setInspectionReceipt(null);
+    const latest = await refreshHistory().catch(() => undefined);
+    if (
+      cancelError &&
+      latest &&
+      latest.id === turnId &&
+      latest.status === "awaiting_tools"
+    ) {
+      setError(cancelError);
     }
   }
 
@@ -416,6 +494,8 @@ export function ChatPanel({
     setBusy(true);
     const abort = new AbortController();
     controller.current = abort;
+    activeTurnId.current = currentPending.turnId;
+    userStopped.current = false;
     try {
       await streamChat(
         documentId,
@@ -426,6 +506,11 @@ export function ChatPanel({
       );
       setReceipt(null);
     } catch (cause) {
+      if (userStopped.current || abort.signal.aborted) {
+        setReceipt(null);
+        await refreshHistory().catch(() => {});
+        return;
+      }
       setError(
         cause instanceof Error
           ? cause.message
@@ -446,6 +531,8 @@ export function ChatPanel({
         setReceipt(body);
       }
     } finally {
+      userStopped.current = false;
+      activeTurnId.current = null;
       controller.current = null;
       setBusy(false);
     }
@@ -512,6 +599,8 @@ export function ChatPanel({
     setBusy(true);
     const abort = new AbortController();
     controller.current = abort;
+    activeTurnId.current = currentInspection.turnId;
+    userStopped.current = false;
     try {
       await streamChat(
         documentId,
@@ -522,6 +611,11 @@ export function ChatPanel({
       );
       setInspectionReceipt(null);
     } catch (cause) {
+      if (userStopped.current || abort.signal.aborted) {
+        setInspectionReceipt(null);
+        await refreshHistory().catch(() => {});
+        return;
+      }
       setError(
         cause instanceof Error
           ? cause.message
@@ -543,6 +637,8 @@ export function ChatPanel({
         setInspectionReceipt(body);
       }
     } finally {
+      userStopped.current = false;
+      activeTurnId.current = null;
       controller.current = null;
       setBusy(false);
     }
@@ -583,7 +679,19 @@ export function ChatPanel({
     <>
       <div className={styles.inspectorHeader}>
         <strong>AI Agent</strong>
-        {busy ? <span className={styles.chatWorking}>Working…</span> : null}
+        {busy ? (
+          <span className={styles.chatWorking}>
+            Working…
+            <button
+              type="button"
+              onClick={() => void stop()}
+              className={styles.chatStopButton}
+              aria-label="Stop response"
+            >
+              Stop
+            </button>
+          </span>
+        ) : null}
       </div>
       {!documentId ? (
         <div className={styles.chatEmpty}>
@@ -626,15 +734,26 @@ export function ChatPanel({
                 {inspectionReceipt
                   ? "Inspection result ready to retry."
                   : "Inspecting document…"}
-                {inspectionReceipt || error ? (
+                <span className={styles.chatInlineActions}>
+                  {inspectionReceipt || error ? (
+                    <button
+                      type="button"
+                      onClick={() => void completeInspection()}
+                      disabled={busy}
+                      className={styles.chatInlineButton}
+                    >
+                      Retry inspection
+                    </button>
+                  ) : null}
                   <button
                     type="button"
-                    onClick={() => void completeInspection()}
+                    onClick={() => void cancelInspection()}
                     disabled={busy}
+                    className={styles.chatInlineButton}
                   >
-                    Retry inspection
+                    Cancel inspection
                   </button>
-                ) : null}
+                </span>
               </p>
             ) : null}
             {pending ? (
@@ -716,6 +835,16 @@ export function ChatPanel({
                       className={styles.chatReject}
                     >
                       {pending.recovered ? "Dismiss suggestion" : "Reject"}
+                    </button>
+                  ) : null}
+                  {receipt ? (
+                    <button
+                      type="button"
+                      onClick={() => void dismissPending()}
+                      disabled={busy}
+                      className={styles.chatReject}
+                    >
+                      Dismiss
                     </button>
                   ) : null}
                 </div>

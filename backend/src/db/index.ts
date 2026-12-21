@@ -16,3 +16,11 @@ export async function createDb(hyperdrive: HyperdriveBinding) {
 }
 
 export type Database = Awaited<ReturnType<typeof createDb>>;
+
+const closedClients = new WeakSet<object>();
+
+export async function closeDb(db: Database | undefined): Promise<void> {
+  if (!db || closedClients.has(db.$client)) return;
+  closedClients.add(db.$client);
+  await db.$client.end().catch(() => {});
+}
