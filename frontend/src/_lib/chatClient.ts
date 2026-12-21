@@ -13,7 +13,18 @@ export type StoredTurn = {
   id: string;
   sequence: number;
   status: string;
-  messages: Array<{ role: string; content: string | Array<{ type: string; text?: string; toolName?: string; output?: { value?: { status?: string } } }> }>;
+  messages: Array<{
+    role: string;
+    content:
+      | string
+      | Array<{
+          type: string;
+          text?: string;
+          toolName?: string;
+          input?: { operations?: Array<{ type?: string }> };
+          output?: { value?: { status?: string } };
+        }>;
+  }>;
   pendingEdit: PendingChatEdit | PendingChatInspection | null;
 };
 
@@ -214,35 +225,122 @@ export function formatAssistantText(text: string): string {
     .replace(/^[ \t]*\*[ \t]+/gm, "• ");
 }
 
-export type ChatDisplay = { id: string; role: "user" | "assistant" | "status"; text: string };
+export type AppliedChangeCard = {
+  heading: string;
+  badge: "Removed" | "Added" | "Updated" | "Formatted";
+  badgeTone: "rose" | "emerald" | "blue";
+  summary: string;
+  canUndo?: boolean;
+};
+
+export type ChatDisplay = {
+  id: string;
+  role: "user" | "assistant" | "status";
+  text: string;
+  appliedCard?: AppliedChangeCard;
+};
+
+function inferChangeCard(
+  opTypes: string[],
+  summaryText: string,
+): AppliedChangeCard {
+  const count = opTypes.length;
+  const heading =
+    count > 1 ? `Applied ${count} changes` : count === 1 ? "Applied 1 change" : "Applied changes";
+  const lowered = summaryText.toLowerCase();
+  if (
+    (count > 0 && opTypes.every((t) => t === "deleteParagraph")) ||
+    lowered.startsWith("removed") ||
+    lowered.startsWith("deleted")
+  ) {
+    return { heading, badge: "Removed", badgeTone: "rose", summary: summaryText };
+  }
+  if (
+    (count > 0 && opTypes.every((t) => t === "insertParagraph")) ||
+    lowered.startsWith("added") ||
+    lowered.startsWith("inserted")
+  ) {
+    return { heading, badge: "Added", badgeTone: "emerald", summary: summaryText };
+  }
+  if (
+    count > 0 &&
+    opTypes.every((t) => t === "formatText" || t === "formatParagraph")
+  ) {
+    return { heading, badge: "Formatted", badgeTone: "blue", summary: summaryText };
+  }
+  return { heading, badge: "Updated", badgeTone: "blue", summary: summaryText };
+}
 
 export function displayHistory(turns: StoredTurn[]): ChatDisplay[] {
-  return turns.toReversed().flatMap((turn) => turn.messages.flatMap((message, index): ChatDisplay[] => {
-    if (message.role === "user") {
-      return typeof message.content === "string"
-        ? [{ id: `${turn.id}:${index}`, role: "user" as const, text: message.content }]
-        : [];
-    }
-    if (message.role === "assistant") {
-      const text = typeof message.content === "string"
-        ? message.content
-        : message.content.filter((part) => part.type === "text").map((part) => part.text ?? "").join("");
-      return text ? [{ id: `${turn.id}:${index}`, role: "assistant" as const, text }] : [];
-    }
-    if (message.role === "tool" && Array.isArray(message.content)) {
-      if (turn.messages.slice(index + 1).some((later) => later.role === "assistant")) return [];
-      const tool = message.content.find((part) => part.type === "tool-result");
-      const status = tool?.output?.value?.status;
-      if (tool?.toolName === "inspectDocument") {
-        if (status === "ok") return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Document inspection completed." }];
-        return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Document inspection could not be completed." }];
+  return turns.toReversed().flatMap((turn) => {
+    const appliedEditOps: string[] = [];
+    let hasAppliedEdit = false;
+    for (const msg of turn.messages) {
+      if (msg.role === "assistant" && Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (part.type === "tool-call" && part.toolName === "editDocument") {
+            const ops = part.input?.operations ?? [];
+            for (const op of ops) {
+              if (op.type) appliedEditOps.push(op.type);
+            }
+          }
+        }
       }
-      if (status === "applied") return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Changes applied and saved." }];
-      if (status === "rejected") return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Suggestion rejected." }];
-      if (status === "conflict" || status === "failed") return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Suggestion could not be applied." }];
+      if (msg.role === "tool" && Array.isArray(msg.content)) {
+        const tool = msg.content.find((part) => part.type === "tool-result");
+        if (tool?.toolName === "editDocument" && tool.output?.value?.status === "applied") {
+          hasAppliedEdit = true;
+        }
+      }
     }
-    return [];
-  }));
+
+    let renderedAppliedCard = false;
+    return turn.messages.flatMap((message, index): ChatDisplay[] => {
+      if (message.role === "user") {
+        return typeof message.content === "string"
+          ? [{ id: `${turn.id}:${index}`, role: "user" as const, text: message.content }]
+          : [];
+      }
+      if (message.role === "assistant") {
+        const text = typeof message.content === "string"
+          ? message.content
+          : message.content.filter((part) => part.type === "text").map((part) => part.text ?? "").join("");
+        if (!text) return [];
+        const clean = formatAssistantText(text);
+        if (hasAppliedEdit && !renderedAppliedCard && index === turn.messages.length - 1) {
+          renderedAppliedCard = true;
+          return [{
+            id: `${turn.id}:${index}`,
+            role: "assistant" as const,
+            text: clean,
+            appliedCard: inferChangeCard(appliedEditOps, clean),
+          }];
+        }
+        return [{ id: `${turn.id}:${index}`, role: "assistant" as const, text: clean }];
+      }
+      if (message.role === "tool" && Array.isArray(message.content)) {
+        if (turn.messages.slice(index + 1).some((later) => later.role === "assistant")) return [];
+        const tool = message.content.find((part) => part.type === "tool-result");
+        const status = tool?.output?.value?.status;
+        if (tool?.toolName === "inspectDocument") {
+          if (status === "ok") return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Document inspection completed." }];
+          return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Document inspection could not be completed." }];
+        }
+        if (status === "applied") {
+          const text = "Changes applied and saved.";
+          return [{
+            id: `${turn.id}:${index}`,
+            role: "assistant" as const,
+            text,
+            appliedCard: inferChangeCard(appliedEditOps, text),
+          }];
+        }
+        if (status === "rejected") return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Suggestion rejected." }];
+        if (status === "conflict" || status === "failed") return [{ id: `${turn.id}:${index}`, role: "status" as const, text: "Suggestion could not be applied." }];
+      }
+      return [];
+    });
+  });
 }
 
 export function toolResultBody(turnId: string, toolCallId: string, status: string, snapshot: ChatSnapshot, message?: string) {

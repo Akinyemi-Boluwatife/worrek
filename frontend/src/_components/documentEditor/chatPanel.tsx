@@ -16,6 +16,7 @@ import {
   inspectionResultBody,
   streamChat,
   toolResultBody,
+  type AppliedChangeCard,
   type ChatDisplay,
   type ChatEvent,
   type StoredTurn,
@@ -29,6 +30,94 @@ type Pending = {
   recovered: boolean;
   autoApprove: boolean;
 };
+
+const BADGE_STYLES: Record<AppliedChangeCard["badgeTone"], string> = {
+  rose: "border-rose-200/60 bg-rose-50 text-rose-700",
+  emerald: "border-emerald-200/60 bg-emerald-50 text-emerald-700",
+  blue: "border-blue-200/60 bg-blue-50 text-blue-700",
+};
+
+function operationBadge(operation: ChatOperation): {
+  label: AppliedChangeCard["badge"];
+  tone: AppliedChangeCard["badgeTone"];
+} {
+  switch (operation.type) {
+    case "deleteParagraph":
+      return { label: "Removed", tone: "rose" };
+    case "insertParagraph":
+      return { label: "Added", tone: "emerald" };
+    case "formatText":
+    case "formatParagraph":
+      return { label: "Formatted", tone: "blue" };
+    case "replaceText":
+      return operation.text === ""
+        ? { label: "Removed", tone: "rose" }
+        : operation.start === operation.end
+          ? { label: "Added", tone: "emerald" }
+          : { label: "Updated", tone: "blue" };
+    default:
+      return { label: "Updated", tone: "blue" };
+  }
+}
+
+function buildLiveAppliedCard(
+  opTypes: string[],
+  summaryText: string,
+): AppliedChangeCard {
+  const count = opTypes.length;
+  const heading =
+    count > 1
+      ? `Applied ${count} changes`
+      : count === 1
+        ? "Applied 1 change"
+        : "Applied changes";
+  const lowered = summaryText.toLowerCase();
+  if (
+    (count > 0 && opTypes.every((t) => t === "deleteParagraph")) ||
+    lowered.startsWith("removed") ||
+    lowered.startsWith("deleted")
+  ) {
+    return {
+      heading,
+      badge: "Removed",
+      badgeTone: "rose",
+      summary: summaryText,
+      canUndo: true,
+    };
+  }
+  if (
+    (count > 0 && opTypes.every((t) => t === "insertParagraph")) ||
+    lowered.startsWith("added") ||
+    lowered.startsWith("inserted")
+  ) {
+    return {
+      heading,
+      badge: "Added",
+      badgeTone: "emerald",
+      summary: summaryText,
+      canUndo: true,
+    };
+  }
+  if (
+    count > 0 &&
+    opTypes.every((t) => t === "formatText" || t === "formatParagraph")
+  ) {
+    return {
+      heading,
+      badge: "Formatted",
+      badgeTone: "blue",
+      summary: summaryText,
+      canUndo: true,
+    };
+  }
+  return {
+    heading,
+    badge: "Updated",
+    badgeTone: "blue",
+    summary: summaryText,
+    canUndo: true,
+  };
+}
 
 function operationDescription(operation: ChatOperation) {
   switch (operation.type) {
@@ -161,6 +250,7 @@ export function ChatPanel({
   const autoApproval = useRef<string | null>(null);
   const autoInspection = useRef<string | null>(null);
   const userStopped = useRef(false);
+  const appliedOpsForTurn = useRef<string[]>([]);
   const bottom = useRef<HTMLDivElement>(null);
   const [messages, setMessages] = useState<ChatDisplay[]>([]);
   const [pending, setPending] = useState<Pending | null>(null);
@@ -307,6 +397,26 @@ export function ChatPanel({
         inspection: event.inspection,
       });
     } else if (event.type === "finish") {
+      if (event.status === "completed" && appliedOpsForTurn.current.length > 0) {
+        const msgId = streamMessage.current?.id;
+        const ops = [...appliedOpsForTurn.current];
+        appliedOpsForTurn.current = [];
+        if (msgId) {
+          setMessages((current) =>
+            current.map((item) =>
+              item.id === msgId
+                ? {
+                    ...item,
+                    appliedCard: buildLiveAppliedCard(
+                      ops,
+                      formatAssistantText(item.text),
+                    ),
+                  }
+                : item,
+            ),
+          );
+        }
+      }
       streamMessage.current = null;
       activeTurnId.current = null;
     }
@@ -461,6 +571,9 @@ export function ChatPanel({
           const outcome = adapter.current.apply(pending.edit.batch);
           ({ snapshot, status, message } = outcome);
           if (status === "applied") {
+            appliedOpsForTurn.current.push(
+              ...pending.edit.batch.operations.map((op) => op.type),
+            );
             onAiEditApplied?.();
           }
         } else {
@@ -681,212 +794,407 @@ export function ChatPanel({
     }
   }
 
+  function handleUndoCard(messageId: string) {
+    if (!editor) return;
+    editor.exec({ type: "undo" });
+    onAiEditApplied?.();
+    setMessages((current) =>
+      current.map((item) =>
+        item.id === messageId && item.appliedCard
+          ? {
+              ...item,
+              appliedCard: {
+                ...item.appliedCard,
+                canUndo: false,
+                heading: "Undone",
+              },
+            }
+          : item,
+      ),
+    );
+  }
+
   return (
     <>
-      <div className={styles.inspectorHeader}>
-        <strong>AI Agent</strong>
-        {busy ? (
-          <span className={styles.chatWorking}>
-            Working…
+      <div className="flex h-12 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-4">
+        <div className="flex items-center gap-2">
+          <span
+            className={`h-2 w-2 rounded-full bg-blue-600 ${busy ? "animate-pulse" : ""}`}
+            aria-hidden="true"
+          />
+          <h2 className="text-[13px] font-semibold tracking-tight text-slate-900">
+            Document Assistant
+          </h2>
+        </div>
+        <div className="flex items-center gap-1 text-slate-500">
+          {busy ? (
             <button
               type="button"
               onClick={() => void stop()}
-              className={styles.chatStopButton}
+              className="mr-1 cursor-pointer rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900"
               aria-label="Stop response"
             >
               Stop
             </button>
-          </span>
-        ) : null}
+          ) : null}
+          {documentId ? (
+            <button
+              type="button"
+              onClick={() =>
+                void (cursor ? loadEarlier() : refreshHistory().catch(() => {}))
+              }
+              disabled={loading || busy}
+              className="cursor-pointer rounded-md p-1.5 transition-colors hover:bg-slate-100 hover:text-slate-800 disabled:cursor-not-allowed disabled:opacity-45"
+              title={cursor ? "Load earlier messages" : "Refresh history"}
+              aria-label={cursor ? "Load earlier messages" : "Refresh history"}
+            >
+              <svg
+                className="h-4 w-4"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          ) : null}
+        </div>
       </div>
       {!documentId ? (
-        <div className={styles.chatEmpty}>
+        <div className="flex-1 px-4 py-6 text-[13px] leading-relaxed text-slate-500">
           Save this document to start a conversation about it.
         </div>
       ) : (
         <>
-          <div className={styles.chatThread} aria-live="polite">
+          <div
+            className={`${styles.thinScroll} flex-1 min-h-0 space-y-5 overflow-y-auto px-4 py-5 select-text`}
+            aria-live="polite"
+          >
             {cursor ? (
-              <button
-                type="button"
-                onClick={() => void loadEarlier()}
-                disabled={loading}
-                className={styles.chatEarlier}
-              >
-                Load earlier messages
-              </button>
+              <div className="flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => void loadEarlier()}
+                  disabled={loading}
+                  className="cursor-pointer rounded-md px-2.5 py-1 text-[12px] font-medium text-blue-600 transition-colors hover:bg-slate-100 hover:text-blue-700 disabled:opacity-50"
+                >
+                  Load earlier messages
+                </button>
+              </div>
             ) : null}
             {!messages.length && !loading ? (
-              <p className={styles.chatEmpty}>
+              <p className="text-[13px] leading-relaxed text-slate-500">
                 Ask about this document or describe a change. Choose whether to
                 review each suggested edit or apply it automatically.
               </p>
             ) : null}
-            {messages.map((message) =>
-              message.text ? (
+            {messages.map((message) => {
+              if (!message.text && !message.appliedCard) return null;
+              if (message.role === "user") {
+                return (
+                  <div key={message.id} className="flex justify-end">
+                    <div className="max-w-[85%] rounded-2xl rounded-tr-sm border border-slate-200/70 bg-slate-100 px-3.5 py-2 text-[13px] font-medium break-words whitespace-pre-wrap text-slate-900">
+                      {message.text}
+                    </div>
+                  </div>
+                );
+              }
+              if (message.role === "status") {
+                return (
+                  <p
+                    key={message.id}
+                    className="text-center text-[11.5px] text-slate-500"
+                  >
+                    {message.text}
+                  </p>
+                );
+              }
+              if (message.appliedCard) {
+                const card = message.appliedCard;
+                return (
+                  <div key={message.id} className="space-y-2.5">
+                    <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50/70">
+                      <div className="flex items-center justify-between border-b border-slate-200/80 bg-white px-3.5 py-2.5">
+                        <div className="flex items-center gap-2">
+                          <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-50 text-emerald-600">
+                            <svg
+                              className="h-3.5 w-3.5"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2.2"
+                              viewBox="0 0 24 24"
+                              aria-hidden="true"
+                            >
+                              <path
+                                d="M5 13l4 4L19 7"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              />
+                            </svg>
+                          </span>
+                          <span className="text-[12.5px] font-semibold text-slate-800">
+                            {card.heading}
+                          </span>
+                        </div>
+                        {card.canUndo ? (
+                          <button
+                            type="button"
+                            onClick={() => handleUndoCard(message.id)}
+                            className="cursor-pointer text-[12px] font-medium text-blue-600 hover:text-blue-700 hover:underline"
+                          >
+                            Undo
+                          </button>
+                        ) : null}
+                      </div>
+                      <div className="space-y-2 px-3.5 py-2.5 text-[12.5px]">
+                        <div className="flex items-start gap-2 text-slate-700">
+                          <span
+                            className={`mt-0.5 shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold tracking-wider uppercase ${BADGE_STYLES[card.badgeTone]}`}
+                          >
+                            {card.badge}
+                          </span>
+                          <span className="leading-snug break-words">
+                            {card.summary}
+                          </span>
+                        </div>
+                        <p className="text-[11.5px] text-slate-500">
+                          Saved automatically.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              }
+              const formatted = formatAssistantText(message.text);
+              const paragraphs = formatted
+                .split(/\n{2,}/)
+                .map((p) => p.trim())
+                .filter(Boolean);
+              return (
                 <div
                   key={message.id}
-                  className={`${styles.chatMessage} ${message.role === "user" ? styles.chatUser : message.role === "status" ? styles.chatStatus : styles.chatAssistant}`}
+                  className="space-y-2 text-[13px] leading-relaxed break-words text-slate-700"
                 >
-                  {message.role === "assistant"
-                    ? formatAssistantText(message.text)
-                    : message.text}
+                  {paragraphs.map((paragraph, idx) => (
+                    <p key={idx} className="whitespace-pre-wrap">
+                      {paragraph}
+                    </p>
+                  ))}
                 </div>
-              ) : null,
-            )}
+              );
+            })}
             {busy && !pending && !pendingInspection ? (
-              <p className={styles.chatThinking}>Thinking…</p>
+              <p className="text-[12.5px] text-slate-500">Thinking…</p>
             ) : null}
             {pendingInspection ? (
-              <p className={styles.chatThinking} role="status">
-                {inspectionReceipt
-                  ? "Inspection result ready to retry."
-                  : "Inspecting document…"}
-                <span className={styles.chatInlineActions}>
+              <div
+                className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-[12.5px] text-slate-600"
+                role="status"
+              >
+                <span>
+                  {inspectionReceipt
+                    ? "Inspection result ready to retry."
+                    : "Inspecting document…"}
+                </span>
+                <span className="ml-auto inline-flex items-center gap-1.5">
                   {inspectionReceipt || error ? (
                     <button
                       type="button"
                       onClick={() => void completeInspection()}
                       disabled={busy}
-                      className={styles.chatInlineButton}
+                      className="cursor-pointer rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
                     >
-                      Retry inspection
+                      Retry
                     </button>
                   ) : null}
                   <button
                     type="button"
                     onClick={() => void cancelInspection()}
                     disabled={busy}
-                    className={styles.chatInlineButton}
+                    className="cursor-pointer rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
                   >
-                    Cancel inspection
+                    Cancel
                   </button>
                 </span>
-              </p>
+              </div>
             ) : null}
             {pending ? (
               <section
-                className={styles.chatProposal}
+                className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50/70"
                 aria-label="Proposed document changes"
               >
-                <strong>Suggested changes</strong>
-                {receipt?.status === "applied" ? (
-                  <p>Applied in the editor. Confirming the result…</p>
-                ) : null}
-                {pending.recovered ? (
-                  <p>
-                    This suggestion was left pending when the editor closed.
-                    Dismiss it to continue chatting.
-                  </p>
-                ) : (
-                  pending.edit.batch.operations.map((operation, index) => {
-                    const description = operationDescription(operation);
-                    return (
-                      <div key={index} className={styles.chatChange}>
-                        <b>{description.title}</b>
-                        {description.before ? (
-                          <span className={styles.chatBefore}>
-                            {description.before}
-                          </span>
-                        ) : null}
-                        {description.after ? (
-                          <span className={styles.chatAfter}>
-                            {operation.type === "formatText"
-                              ? [operation.color, operation.highlightColor]
-                                  .filter((color): color is string =>
-                                    Boolean(color),
-                                  )
-                                  .map((color, colorIndex) => (
-                                    <span
-                                      key={colorIndex}
-                                      aria-hidden="true"
-                                      style={{
-                                        display: "inline-block",
-                                        width: 11,
-                                        height: 11,
-                                        marginRight: 6,
-                                        border: "1px solid #94a3b8",
-                                        borderRadius: 2,
-                                        backgroundColor: color,
-                                      }}
-                                    />
-                                  ))
-                              : null}
-                            {description.after}
-                          </span>
-                        ) : null}
-                      </div>
-                    );
-                  })
-                )}
-                {pending.autoApprove && !receipt && !error ? (
-                  <p role="status">Applying automatically…</p>
-                ) : null}
-                <div className={styles.chatProposalActions}>
-                  {!pending.recovered &&
-                  (!pending.autoApprove || receipt || error) ? (
-                    <button
-                      type="button"
-                      onClick={() => void acknowledge("apply")}
-                      disabled={busy}
-                      className={styles.chatApply}
-                    >
-                      {receipt ? "Retry confirmation" : "Apply changes"}
-                    </button>
+                <div className="flex items-center justify-between border-b border-slate-200/80 bg-white px-3.5 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="h-2 w-2 rounded-full bg-blue-600"
+                      aria-hidden="true"
+                    />
+                    <span className="text-[12.5px] font-semibold text-slate-800">
+                      Suggested changes
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-medium text-slate-500">
+                    {pending.edit.batch.operations.length}{" "}
+                    {pending.edit.batch.operations.length === 1
+                      ? "change"
+                      : "changes"}
+                  </span>
+                </div>
+                <div className="space-y-2.5 px-3.5 py-2.5 text-[12.5px]">
+                  {receipt?.status === "applied" ? (
+                    <p className="text-slate-600">
+                      Applied in the editor. Confirming…
+                    </p>
                   ) : null}
-                  {!receipt &&
-                  (!pending.autoApprove || pending.recovered || error) ? (
-                    <button
-                      type="button"
-                      onClick={() => void acknowledge("reject")}
-                      disabled={busy}
-                      className={styles.chatReject}
-                    >
-                      {pending.recovered ? "Dismiss suggestion" : "Reject"}
-                    </button>
+                  {pending.recovered ? (
+                    <p className="text-slate-600">
+                      This suggestion was left pending when the editor closed.
+                      Dismiss it to continue chatting.
+                    </p>
+                  ) : (
+                    pending.edit.batch.operations.map((operation, index) => {
+                      const description = operationDescription(operation);
+                      const badge = operationBadge(operation);
+                      return (
+                        <div
+                          key={index}
+                          className="space-y-1.5 border-b border-slate-200/70 pb-2 last:border-b-0 last:pb-0"
+                        >
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold tracking-wider uppercase ${BADGE_STYLES[badge.tone]}`}
+                            >
+                              {badge.label}
+                            </span>
+                            <span className="font-medium text-slate-800">
+                              {description.title}
+                            </span>
+                          </div>
+                          {description.before ? (
+                            <p className="border-l-2 border-rose-300 pl-2.5 text-[12px] leading-snug break-words whitespace-pre-wrap text-rose-800/90">
+                              {description.before}
+                            </p>
+                          ) : null}
+                          {description.after ? (
+                            <p className="border-l-2 border-emerald-400 pl-2.5 text-[12px] leading-snug break-words whitespace-pre-wrap text-emerald-900">
+                              {operation.type === "formatText"
+                                ? [operation.color, operation.highlightColor]
+                                    .filter((color): color is string =>
+                                      Boolean(color),
+                                    )
+                                    .map((color, colorIndex) => (
+                                      <span
+                                        key={colorIndex}
+                                        aria-hidden="true"
+                                        className="mr-1.5 inline-block h-2.5 w-2.5 rounded-xs border border-slate-400 align-middle"
+                                        style={{ backgroundColor: color }}
+                                      />
+                                    ))
+                                : null}
+                              {description.after}
+                            </p>
+                          ) : null}
+                        </div>
+                      );
+                    })
+                  )}
+                  {pending.autoApprove && !receipt && !error ? (
+                    <p className="text-[11.5px] text-slate-500" role="status">
+                      Applying automatically…
+                    </p>
                   ) : null}
-                  {receipt ? (
-                    <button
-                      type="button"
-                      onClick={() => void dismissPending()}
-                      disabled={busy}
-                      className={styles.chatReject}
-                    >
-                      Dismiss
-                    </button>
-                  ) : null}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {!pending.recovered &&
+                    (!pending.autoApprove || receipt || error) ? (
+                      <button
+                        type="button"
+                        onClick={() => void acknowledge("apply")}
+                        disabled={busy}
+                        className="cursor-pointer rounded-lg bg-blue-600 px-3 py-1.5 text-[12px] font-medium text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-wait disabled:opacity-55"
+                      >
+                        {receipt ? "Retry confirmation" : "Apply changes"}
+                      </button>
+                    ) : null}
+                    {!receipt &&
+                    (!pending.autoApprove || pending.recovered || error) ? (
+                      <button
+                        type="button"
+                        onClick={() => void acknowledge("reject")}
+                        disabled={busy}
+                        className="cursor-pointer rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[12px] font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-wait disabled:opacity-55"
+                      >
+                        {pending.recovered ? "Dismiss" : "Reject"}
+                      </button>
+                    ) : null}
+                    {receipt ? (
+                      <button
+                        type="button"
+                        onClick={() => void dismissPending()}
+                        disabled={busy}
+                        className="cursor-pointer rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[12px] font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-wait disabled:opacity-55"
+                      >
+                        Dismiss
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               </section>
             ) : null}
             {error ? (
-              <p role="alert" className={styles.chatError}>
-                {error}
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-[12.5px] leading-snug text-rose-800"
+              >
+                <span>{error}</span>
                 {!historyReady ? (
                   <button
                     type="button"
                     onClick={() => void refreshHistory().catch(() => {})}
+                    className="cursor-pointer text-[12px] font-semibold text-rose-700 underline"
                   >
                     Retry loading chat
                   </button>
                 ) : null}
-              </p>
+              </div>
             ) : null}
             <div ref={bottom} />
           </div>
           <form
-            className={styles.composerDock}
+            className="shrink-0 border-t border-slate-200 bg-white p-3.5"
             onSubmit={(event) => void send(event)}
           >
-            <div className={styles.composerBox}>
-              <label
-                className={styles.composerScope}
-                htmlFor="document-chat-input"
-              >
-                Current document
-              </label>
+            <div className="rounded-xl border border-slate-200 bg-white shadow-xs transition-all focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/15">
+              <div className="flex items-center px-3 pt-2.5 pb-1">
+                <label
+                  htmlFor="document-chat-input"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-200/70 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700"
+                >
+                  <svg
+                    className="h-3 w-3 text-slate-500"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  Current document
+                </label>
+              </div>
               <textarea
                 id="document-chat-input"
-                className={styles.composerInput}
+                className="block w-full resize-none border-0 bg-transparent px-3 py-1.5 text-[13px] leading-relaxed text-slate-900 placeholder:text-slate-400 focus:ring-0 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
                 onKeyDown={(event) => {
@@ -895,7 +1203,7 @@ export function ChatPanel({
                     event.currentTarget.form?.requestSubmit();
                   }
                 }}
-                placeholder="Ask a question or describe a change…"
+                placeholder="Ask a question or describe a change..."
                 rows={2}
                 maxLength={16_000}
                 disabled={
@@ -905,24 +1213,40 @@ export function ChatPanel({
                   !historyReady
                 }
               />
-              <div className={styles.composerFooter}>
-                <select
-                  className={styles.editApprovalSelect}
-                  aria-label="Edit approval mode"
-                  value={approvalMode}
-                  onChange={(event) =>
-                    setApprovalMode(event.target.value as EditApprovalMode)
-                  }
-                  disabled={
-                    busy || Boolean(pending) || Boolean(pendingInspection)
-                  }
-                >
-                  <option value="review">Review edit</option>
-                  <option value="auto">Auto approve edit</option>
-                </select>
+              <div className="flex items-center justify-between px-3 pt-1 pb-2.5">
+                <div className="relative inline-flex items-center">
+                  <select
+                    className="cursor-pointer appearance-none rounded-lg py-1 pr-7 pl-2.5 text-[12px] font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
+                    aria-label="Edit approval mode"
+                    value={approvalMode}
+                    onChange={(event) =>
+                      setApprovalMode(event.target.value as EditApprovalMode)
+                    }
+                    disabled={
+                      busy || Boolean(pending) || Boolean(pendingInspection)
+                    }
+                  >
+                    <option value="review">Review edit</option>
+                    <option value="auto">Auto approve edit</option>
+                  </select>
+                  <svg
+                    className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-slate-400"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M19 9l-7 7-7-7"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </div>
                 <button
                   type="submit"
-                  className={styles.sendButton}
+                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg bg-blue-600 text-white shadow-xs transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-45"
                   disabled={
                     !draft.trim() ||
                     busy ||
@@ -930,13 +1254,19 @@ export function ChatPanel({
                     Boolean(pendingInspection) ||
                     !historyReady
                   }
+                  title="Send message"
                   aria-label="Send message"
                 >
-                  <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <svg
+                    className="h-4 w-4"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
                     <path
-                      d="M4 10h12m0 0-5-5m5 5-5 5"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
+                      d="M5 12h14M13 6l6 6-6 6"
                       strokeLinecap="round"
                       strokeLinejoin="round"
                     />
