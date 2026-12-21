@@ -250,6 +250,8 @@
 .ribbon :global(.docx-toolbar__button[data-active]) { background: #eef3ff; color: #4274dc; }
 
 .scrollArea :global(.docx-editor__scroll-container) {
+  flex: 1;
+  min-height: 0;
   height: 100%;
   min-width: 0;
 }
@@ -325,13 +327,5 @@
     font-size: 10px;
     padding-inline: 8px;
     white-space: nowrap;
-  }
-
-  .documentStage {
-    height: 60dvh;
-  }
-
-  .aiPanel {
-    min-height: 420px;
   }
 }

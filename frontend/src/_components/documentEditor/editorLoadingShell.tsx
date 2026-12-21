@@ -88,8 +88,8 @@ export function EditorLoadingShell() {
         <span className="h-6 w-28 rounded bg-[#e8ebf0] max-[650px]:hidden" />
         <span className="h-6 w-20 rounded bg-[#e8ebf0] max-[950px]:hidden" />
       </div>
-      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_420px] bg-[#f7f8fa] max-[1200px]:grid-cols-[minmax(0,1fr)_360px] max-[950px]:grid-cols-[minmax(0,1fr)_300px] max-[650px]:grid-cols-1 max-[650px]:grid-rows-[auto_auto] max-[650px]:overflow-y-auto">
-        <main className="flex min-h-0 min-w-0 flex-col max-[650px]:h-[60dvh]">
+      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_420px] grid-rows-[minmax(0,1fr)] bg-[#f7f8fa] max-[1200px]:grid-cols-[minmax(0,1fr)_340px] max-[900px]:grid-cols-1">
+        <main className="flex min-h-0 min-w-0 flex-col">
           <div
             className="h-6 shrink-0 border-b border-[#e3e6eb] bg-white"
             aria-hidden="true"
@@ -115,7 +115,7 @@ export function EditorLoadingShell() {
             <span>English (US)</span>
           </div>
         </main>
-        <aside className="flex min-h-0 min-w-0 flex-col border-l border-[#e3e6eb] bg-white max-[650px]:min-h-[420px] max-[650px]:border-l-0 max-[650px]:border-t">
+        <aside className="flex min-h-0 min-w-0 flex-col border-l border-[#e3e6eb] bg-white max-[900px]:hidden">
           <div className="flex min-h-16 items-center border-b border-[#e9edf2] px-[15px] text-[13px] font-semibold text-[#293547]">
             AI Assistant
           </div>

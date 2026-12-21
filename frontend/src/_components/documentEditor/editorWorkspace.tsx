@@ -1,7 +1,7 @@
 import Link from "next/link";
+import { useState, type RefObject } from "react";
 import { DocxEditor, useDocxEditor, useEditorSnapshot } from "@docx-editor.dev/react";
 import type { DocxEditorInstance } from "@docx-editor.dev/core/editor";
-import type { RefObject } from "react";
 import { ChatPanel } from "./chatPanel";
 import { EditorToolbar } from "./editorToolbar";
 import styles from "./editor.module.css";
@@ -42,10 +42,12 @@ export function EditorWorkspace({
   isBlank, isLoadingDocument, loadError, currentDocumentId, isEditorReady,
   editorInstance, onAiEditApplied,
 }: EditorWorkspaceProps) {
+  const [compactPane, setCompactPane] = useState<"document" | "ai">("document");
+
   return (
     <>
           <DocxEditor.Menu
-            className={`${styles.menuBar} flex h-8 shrink-0 items-center border-b border-[#e7eaf0] bg-white px-4 font-sans text-[12px] print:hidden`}
+            className={`${styles.menuBar} flex h-8 shrink-0 items-center overflow-x-auto border-b border-[#e7eaf0] bg-white px-4 font-sans text-[12px] print:hidden`}
             fileName={currentDocumentTitle || fileName.replace(/\.docx$/i, "")}
             onOpen={() => fileInputRef.current?.click()}
             onSave={() => void onSaveDocx()}
@@ -54,14 +56,49 @@ export function EditorWorkspace({
           <EditorToolbar />
 
           <div
-            className={`${styles.workspace} relative grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_420px] grid-rows-[minmax(0,1fr)] bg-[#f7f8fa] max-[1200px]:grid-cols-[minmax(0,1fr)_360px] max-[950px]:grid-cols-[minmax(0,1fr)_300px] max-[650px]:grid-cols-1 max-[650px]:grid-rows-[auto_auto] max-[650px]:overflow-y-auto`}
+            className="hidden shrink-0 items-center gap-1 border-b border-[#e3e6eb] bg-white px-3 py-1.5 print:hidden max-[900px]:flex"
+            role="tablist"
+            aria-label="Editor view"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={compactPane === "document"}
+              onClick={() => setCompactPane("document")}
+              className={`flex-1 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                compactPane === "document"
+                  ? "bg-[#1c293b] text-white"
+                  : "bg-[#f4f6f9] text-[#536174] hover:text-[#202938]"
+              }`}
+            >
+              Document
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={compactPane === "ai"}
+              onClick={() => setCompactPane("ai")}
+              className={`flex-1 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                compactPane === "ai"
+                  ? "bg-[#1c293b] text-white"
+                  : "bg-[#f4f6f9] text-[#536174] hover:text-[#202938]"
+              }`}
+            >
+              AI Assistant
+            </button>
+          </div>
+
+          <div
+            className={`${styles.workspace} relative grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_420px] grid-rows-[minmax(0,1fr)] bg-[#f7f8fa] max-[1200px]:grid-cols-[minmax(0,1fr)_340px] max-[900px]:grid-cols-1 max-[900px]:grid-rows-[minmax(0,1fr)]`}
           >
             <section
-              className={`${styles.documentStage} flex min-h-0 min-w-0 flex-col overflow-hidden max-[650px]:h-[60dvh]`}
+              className={`${styles.documentStage} flex min-h-0 min-w-0 flex-col overflow-hidden ${
+                compactPane === "ai" ? "max-[900px]:hidden" : ""
+              }`}
             >
               <DocxEditor.HorizontalRuler className="print:hidden" />
               <div
-                className={`${styles.scrollArea} relative min-h-0 min-w-0 flex-1 overflow-hidden`}
+                className={`${styles.scrollArea} relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden`}
               >
                 <DocxEditor.Navigation />
                 <DocxEditor.Viewport>
@@ -79,11 +116,11 @@ export function EditorWorkspace({
                   <DocxEditor.PageNumber />
                 </DocxEditor.Viewport>
               </div>
-              <div className="flex shrink-0 items-center gap-6 border-t border-[#e3e6eb] bg-white px-4 py-1 text-[11px] text-muted print:hidden">
+              <div className="flex shrink-0 items-center gap-3 border-t border-[#e3e6eb] bg-white px-4 py-1 text-[11px] text-muted sm:gap-6 print:hidden">
                 <span className="shrink-0">
                   <WordCount />
                 </span>
-                <span className="shrink-0">English (US)</span>
+                <span className="shrink-0 max-[480px]:hidden">English (US)</span>
                 <DocxEditor.Toolbar
                   preset={false}
                   overflow={false}
@@ -95,7 +132,9 @@ export function EditorWorkspace({
             </section>
 
             <aside
-              className={`${styles.aiPanel} flex min-h-0 min-w-0 flex-col border-l border-[#e3e6eb] bg-white max-[650px]:border-l-0 max-[650px]:border-t`}
+              className={`${styles.aiPanel} flex min-h-0 min-w-0 flex-col border-l border-[#e3e6eb] bg-white max-[900px]:border-l-0 ${
+                compactPane === "document" ? "max-[900px]:hidden" : ""
+              }`}
             >
               {isBlank ? (
                 <div className={styles.inspectorHeader}>
