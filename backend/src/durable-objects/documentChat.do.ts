@@ -8,17 +8,13 @@ export class DocumentChatDO extends DurableObject<CloudflareBindings> {
 
   constructor(ctx: DurableObjectState, env: CloudflareBindings) {
     super(ctx, env);
-    let initialized!: DocumentChatEngine;
-    this.ctx.blockConcurrencyWhile(async () => {
-      initialized = new DocumentChatEngine({
-        sql: new CloudflareSqlAdapter(this.ctx.storage),
-        setAlarm: (atMs) => this.ctx.storage.setAlarm(atMs),
-        deleteAlarm: () => this.ctx.storage.deleteAlarm(),
-        waitUntil: (promise) => this.ctx.waitUntil(promise),
-        createModel: () => createChatModel(this.env),
-      });
+    this.engine = new DocumentChatEngine({
+      sql: new CloudflareSqlAdapter(this.ctx.storage),
+      setAlarm: (atMs) => this.ctx.storage.setAlarm(atMs),
+      deleteAlarm: () => this.ctx.storage.deleteAlarm(),
+      waitUntil: (promise) => this.ctx.waitUntil(promise),
+      createModel: () => createChatModel(this.env),
     });
-    this.engine = initialized;
   }
 
   getHistory(before?: number) {

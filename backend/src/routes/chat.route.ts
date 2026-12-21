@@ -42,6 +42,8 @@ function logChatRouteError(event: string, error: unknown, turnId?: string) {
       event,
       turnId,
       errorName: error instanceof Error ? error.name : typeof error,
+      errorMessage:
+        error instanceof Error ? error.message.slice(0, 200) : undefined,
       reasonCode:
         error instanceof ChatError
           ? error.status
