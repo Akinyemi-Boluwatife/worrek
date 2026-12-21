@@ -33,6 +33,34 @@
       "bucket_name": "worrek-documents",
     },
   ],
+  "env": {
+    "dev": {
+      "name": "worrek-backend-dev",
+      "secrets": {
+        "required": ["BETTER_AUTH_SECRET", "BETTER_AUTH_URL", "DEEPSEEK_API_KEY"],
+      },
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "DOCUMENT_CHAT",
+            "class_name": "DocumentChatDO",
+          },
+        ],
+      },
+      "hyperdrive": [
+        {
+          "binding": "HYPERDRIVE",
+          "id": "81649edbc3914b109d235615319efb16",
+        },
+      ],
+      "r2_buckets": [
+        {
+          "binding": "DOCUMENTS_BUCKET",
+          "bucket_name": "worrek-documents",
+        },
+      ],
+    },
+  },
   // "vars": {
   //   "MY_VAR": "my-variable"
   // },
