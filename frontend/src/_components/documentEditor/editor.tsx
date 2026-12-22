@@ -1,19 +1,15 @@
 "use client";
 
-import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
 import { DocxEditor, LocaleProvider } from "@docx-editor.dev/react";
 import type { DocxEditorInstance } from "@docx-editor.dev/core/editor";
 import en from "@docx-editor.dev/i18n/en";
 import "@docx-editor.dev/core/styles/editor.css";
-import {
-  downloadEditorDocument,
-  readEditorFile,
-  saveEditorDocument,
-} from "@/_lib/editorPage";
-import { saveDocument, type OpenDocumentResult } from "@/_lib/documentClient";
+import { readEditorFile } from "@/_lib/editorPage";
+import type { OpenDocumentResult } from "@/_lib/documentClient";
 import { useEditorDocumentLoad } from "@/_lib/useEditorDocumentLoad";
 import { useEditorRename } from "@/_lib/useEditorRename";
+import { useEditorSave } from "@/_lib/useEditorSave";
 import { useEditorStore } from "@/_stores/editor.store";
 import styles from "./editor.module.css";
 import { EditorHeader } from "./editorHeader";
@@ -28,7 +24,6 @@ export function Editor({
   documentId?: string;
   documentLoad?: Promise<OpenDocumentResult>;
 }) {
-  const router = useRouter();
   const [editorInstance, setEditorInstance] =
     useState<DocxEditorInstance | null>(null);
   const {
@@ -46,42 +41,43 @@ export function Editor({
     setFileName,
   } = useEditorDocumentLoad({ newDocument, documentId, documentLoad });
   const {
-    isRenaming, setIsRenaming, draftTitle, setDraftTitle, isSavingName,
-    renameError, setRenameError, beginRename, resetRename, onSaveName,
+    isRenaming,
+    setIsRenaming,
+    draftTitle,
+    setDraftTitle,
+    isSavingName,
+    renameError,
+    setRenameError,
+    beginRename,
+    resetRename,
+    onSaveName,
   } = useEditorRename(fileName);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const moreMenuRef = useRef<HTMLDetailsElement>(null);
-  const autoSaveInFlightRef = useRef(false);
-  const pendingAutoSaveRef = useRef(false);
   const isBlank = buffer === null && !newDocument;
-  const currentDocumentId = useEditorStore((state) => state.currentDocumentId);
 
-  const currentDocumentTitle = useEditorStore(
-    (state) => state.currentDocumentTitle,
-  );
-  const isDocumentSaved = useEditorStore((state) => state.isDocumentSaved);
-  const saveStatus = useEditorStore((state) => state.saveStatus);
-  const saveError = useEditorStore((state) => state.saveError);
-  const setCurrentDocument = useEditorStore(
-    (state) => state.setCurrentDocument,
-  );
   const setDocumentTitle = useEditorStore((state) => state.setDocumentTitle);
-  const setSaveStatus = useEditorStore((state) => state.setSaveStatus);
   const resetDocument = useEditorStore((state) => state.resetDocument);
 
-  const isSaving = saveStatus === "saving";
-  const saveLabel = isSaving
-    ? "Saving…"
-    : currentDocumentId
-      ? "Save changes"
-      : "Save to Worrek";
-  const statusLabel = isSaving
-    ? "Saving…"
-    : isDocumentSaved
-      ? "Saved to Worrek"
-      : currentDocumentId
-        ? "Unsaved changes"
-        : "Not saved yet";
+  const {
+    currentDocumentId,
+    currentDocumentTitle,
+    saveStatus,
+    saveError,
+    isSaving,
+    saveLabel,
+    statusLabel,
+    setSaveStatus,
+    onSaveToWorrek,
+    onAutoSaveAfterAiEdit,
+    onSaveDocx,
+  } = useEditorSave({
+    editorRef,
+    isBlank,
+    isLoadingDocument,
+    isEditorReady,
+    fileName,
+  });
 
   async function onFileSelect(file: File) {
     const sequence = ++loadSequenceRef.current;
@@ -114,112 +110,6 @@ export function Editor({
     const file = e.target.files?.[0];
     if (file) void onFileSelect(file);
     e.target.value = "";
-  }
-
-  function onSaveToWorrek() {
-    if (isBlank || isLoadingDocument || !isEditorReady || isSaving) return;
-
-    setSaveStatus("saving");
-
-    const editor = editorRef.current;
-    void saveEditorDocument({
-      editor,
-      documentId: currentDocumentId,
-      fileName,
-      title: currentDocumentTitle,
-    })
-      .then(({ result, revisionAtSave }) => {
-        if (!result) {
-          setSaveStatus(
-            "error",
-            "We couldn't read this document. Please try again.",
-          );
-          return;
-        }
-
-        if (result.success) {
-          router.refresh();
-          setCurrentDocument({
-            id: result.document.id,
-            title: result.document.title,
-          });
-          if (editor?.getDocumentHandle().revision !== revisionAtSave)
-            setSaveStatus("idle");
-          if (!currentDocumentId)
-            router.replace(`/editor/${result.document.id}`);
-          return;
-        }
-
-        setSaveStatus("error", result.message);
-      })
-      .catch((error) => {
-        console.error(
-          "Saving document to Worrek failed:",
-          error instanceof Error ? error.message : "Unknown error",
-        );
-
-        setSaveStatus(
-          "error",
-          "We couldn't save this document right now. Please try again.",
-        );
-      });
-  }
-
-  async function onAutoSaveAfterAiEdit() {
-    const editor = editorRef.current;
-    const docId = useEditorStore.getState().currentDocumentId;
-    if (!editor || !docId) return;
-
-    if (autoSaveInFlightRef.current) {
-      pendingAutoSaveRef.current = true;
-      return;
-    }
-
-    autoSaveInFlightRef.current = true;
-    setSaveStatus("saving");
-    try {
-      do {
-        pendingAutoSaveRef.current = false;
-        const revisionAtSave = editor.getDocumentHandle().revision;
-        const content = await editor.save();
-        if (!content) {
-          setSaveStatus(
-            "error",
-            "We couldn't read this document. Please try again.",
-          );
-          return;
-        }
-        const result = await saveDocument(docId, content);
-        if (result.success) {
-          setCurrentDocument({
-            id: result.document.id,
-            title: result.document.title,
-          });
-          if (editor.getDocumentHandle().revision !== revisionAtSave) {
-            pendingAutoSaveRef.current = true;
-          }
-        } else {
-          setSaveStatus("error", result.message);
-          return;
-        }
-      } while (pendingAutoSaveRef.current);
-    } catch (error) {
-      console.error(
-        "Auto-saving document after AI edit failed:",
-        error instanceof Error ? error.message : "Unknown error",
-      );
-      setSaveStatus(
-        "error",
-        "We couldn't save this document right now. Please try again.",
-      );
-    } finally {
-      autoSaveInFlightRef.current = false;
-    }
-  }
-
-  function onSaveDocx() {
-    if (!isEditorReady) return;
-    void downloadEditorDocument(editorRef.current, fileName);
   }
 
   return (
