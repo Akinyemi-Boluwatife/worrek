@@ -19,6 +19,30 @@ import {
   type TurnStatus,
 } from "./contracts";
 import {
+  DEFAULT_KEEPALIVE_MS,
+  decodeTitleHeader,
+  encoder,
+  EVENT_RETENTION_MS,
+  HISTORY_PAGE_SIZE,
+  isTerminalEvent,
+  jsonResponse,
+  mapTurnRow,
+  safeJsonParse,
+  sha256Hex,
+  SUMMARY_DELAY_MS,
+  TERMINAL_STATUSES,
+  type ActiveRun,
+  type ChatHistoryResponse,
+  type ChatHistoryTurn,
+  type DocumentChatEngineOptions,
+  type DocumentChatStub,
+  type EventRow,
+  type MetaRow,
+  type RequestRow,
+  type Subscriber,
+  type TurnRow,
+} from "./engineHelpers";
+import {
   runBackgroundSummary,
   runChatPipeline,
   shouldScheduleSummary,
@@ -26,154 +50,12 @@ import {
 } from "./pipeline";
 import type { ChatSqlAdapter } from "./sqlStore";
 
-const HISTORY_PAGE_SIZE = 30;
-const EVENT_RETENTION_MS = 10 * 60_000;
-const SUMMARY_DELAY_MS = 1_000;
-const DEFAULT_KEEPALIVE_MS = 15_000;
-const TERMINAL_STATUSES: ReadonlySet<TurnStatus> = new Set([
-  "completed",
-  "failed",
-  "interrupted",
-]);
-
-export type ChatHistoryTurn = Omit<
-  StoredChatTurn,
-  "snapshot" | "intentQueue"
->;
-
-export type ChatHistoryResponse = {
-  data: ChatHistoryTurn[];
-  nextCursor: number | null;
+export type {
+  ChatHistoryResponse,
+  ChatHistoryTurn,
+  DocumentChatEngineOptions,
+  DocumentChatStub,
 };
-
-export interface DocumentChatStub {
-  getHistory(before?: number): Promise<ChatHistoryResponse>;
-  cancelActiveTurn(reason?: string): Promise<{
-    cancelled: boolean;
-    turnId: string | null;
-  }>;
-  destroy(): Promise<void>;
-  fetch(request: Request): Promise<Response>;
-}
-
-export type DocumentChatEngineOptions = {
-  sql: ChatSqlAdapter;
-  setAlarm: (atMs: number) => Promise<void>;
-  deleteAlarm: () => Promise<void>;
-  waitUntil: (promise: Promise<unknown>) => void;
-  createModel: () => LanguageModel;
-  now?: () => number;
-  keepaliveIntervalMs?: number;
-};
-
-type MetaRow = {
-  summary: string;
-  summarized_through: number;
-  active_turn_id: string | null;
-  updated_at: number;
-};
-
-type TurnRow = {
-  sequence: number;
-  id: string;
-  status: TurnStatus;
-  messages_json: string;
-  snapshot_json: string | null;
-  pending_tool_json: string | null;
-  intent_queue_json: string | null;
-  step_count: number;
-  created_at: number;
-  updated_at: number;
-};
-
-type RequestRow = {
-  request_id: string;
-  turn_id: string;
-  payload_hash: string;
-  created_at: number;
-};
-
-type EventRow = {
-  turn_id: string;
-  seq: number;
-  event_type: string;
-  payload_json: string;
-  created_at: number;
-};
-
-type Subscriber = {
-  send: (frame: string) => void;
-  close: () => void;
-};
-
-type ActiveRun = {
-  token: string;
-  turnId: string;
-  controller: AbortController;
-  subscribers: Set<Subscriber>;
-  nextSeq: number;
-  finalized: boolean;
-  cancelled: boolean;
-  timeoutId: ReturnType<typeof setTimeout> | null;
-  done: Promise<void>;
-};
-
-const encoder = new TextEncoder();
-
-function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "Content-Type": "application/json",
-      "Cache-Control": "private, no-store",
-    },
-  });
-}
-
-function isTerminalEvent(type: string): boolean {
-  return type === "finish" || type === "error";
-}
-
-async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
-  return Array.from(new Uint8Array(digest), (b) =>
-    b.toString(16).padStart(2, "0"),
-  ).join("");
-}
-
-function decodeTitleHeader(request: Request): string {
-  const raw = request.headers.get("X-Document-Title");
-  if (!raw) return "";
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
-}
-
-function mapTurnRow(row: TurnRow): StoredChatTurn {
-  return {
-    id: row.id,
-    sequence: Number(row.sequence),
-    status: row.status,
-    messages: safeJsonParse<ModelMessage[]>(row.messages_json, []),
-    snapshot: safeJsonParse<Snapshot | null>(row.snapshot_json, null),
-    pendingEdit: safeJsonParse<PendingTool | null>(row.pending_tool_json, null),
-    intentQueue: safeJsonParse<QueuedIntent | null>(row.intent_queue_json, null),
-    stepCount: Number(row.step_count),
-    createdAt: new Date(Number(row.created_at)).toISOString(),
-    updatedAt: new Date(Number(row.updated_at)).toISOString(),
-  };
-}
 
 export class DocumentChatEngine {
   private readonly sql: ChatSqlAdapter;
